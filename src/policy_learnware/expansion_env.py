@@ -5,7 +5,12 @@ import numpy as np
 
 
 def source_bounds(task, source):
-    limit = {"CheetahRun": np.pi, "WalkerWalk": 1.000001, "ReacherEasy": 1.0}[task]
+    if task == "CartpoleSwingup":
+        # Native reset angle = pi + N(0, .01**2). Split by magnitude at its median.
+        boundary = 0.006744897501960817
+        return {"s0": (0., boundary), "s1": (boundary, np.pi)}[source]
+    limit = {"CheetahRun": np.pi, "WalkerWalk": 1.000001,
+             "ReacherEasy": 1.0, "FingerTurnHard": 1.0}[task]
     return {"s0": (-limit, 0.0), "s1": (0.0, limit)}[source]
 
 
@@ -18,6 +23,13 @@ def native_env(task):
 
 
 def source_feature(task, env):
+    if task == "FingerTurnHard":
+        target = int(env.mj_model.body("target").mocapid[0])
+        hinge = int(env.mj_model.joint("hinge").id)
+        return lambda state: state.data.mocap_pos[target, 2] - state.data.xanchor[hinge, 2]
+    if task == "CartpoleSwingup":
+        hinge = int(env.mj_model.joint("hinge_1").qposadr[0])
+        return lambda state: abs(state.data.qpos[hinge] - np.pi)
     if task == "ReacherEasy":
         target = int(env.mj_model.body("target").mocapid[0])
         return lambda state: state.data.mocap_pos[target, 0]

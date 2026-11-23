@@ -19,6 +19,17 @@ FLOORS = {
     "ReacherEasy": (869.1750000000001, 858.2062500000001),
 }
 
+PILOT_TASKS = ("FingerTurnHard", "CartpoleSwingup")
+TRAINING_TASKS = (*FLOORS, *PILOT_TASKS)
+
+
+def source_floor(task, source, floor=None):
+    if floor is not None:
+        return floor
+    if task not in FLOORS:
+        raise ValueError(f"provide the preregistered --floor for {task}")
+    return FLOORS[task][int(source[-1])]
+
 
 def panel_seeds(panel, count, seed=0):
     return np.random.SeedSequence([71523, panel, seed]).generate_state(count).tolist()
@@ -62,12 +73,12 @@ def evaluate(policy, env, seeds, directory=None, *, record_speed=False):
 
 
 def qualify(policy, task, source, seed, out, *, qualification_episodes=16,
-            spec_episodes=16, behavior_episodes=4):
+            spec_episodes=16, behavior_episodes=4, floor=None):
     """Audit one selected snapshot, then export disjoint source data when it passes."""
     seeds = panel_seeds(2, qualification_episodes)
     audit_env = create_env(task, source, len(seeds), seed)
     audit, _ = evaluate(policy, audit_env, seeds)
-    floor = FLOORS[task][int(source[-1])]
+    floor = source_floor(task, source, floor)
     audit.update(floor=floor, passed=audit["mean_return"] >= floor)
     if not audit["passed"]:
         return audit, [], []
@@ -104,8 +115,8 @@ def run(args):
     unit = args.num_envs * (args.rollout_steps if args.algorithm == "ppo" else 1)
     args.steps = sorted({((step + unit - 1) // unit) * unit for step in requested})
     out = args.out.resolve()
+    floor = source_floor(args.task, args.source, getattr(args, "floor", None))
     out.mkdir(parents=True, exist_ok=False)
-    floor = FLOORS[args.task][int(args.source[-1])]
     recipe = {k: v for k, v in vars(args).items() if k != "out"}
     write_json(out / "recipe.json", {**recipe, "requested_steps": requested,
                                      "source_floor": floor, "deployment": "deterministic"})
@@ -149,7 +160,7 @@ def run(args):
     audit, episodes, behavior = qualify(
         policy, args.task, args.source, args.seed, out,
         qualification_episodes=args.qualification_episodes, spec_episodes=args.spec_episodes,
-        behavior_episodes=args.behavior_episodes)
+        behavior_episodes=args.behavior_episodes, floor=floor)
     result = {"id": out.name, "task": args.task, "source": args.source,
               "algorithm": args.algorithm, "seed": args.seed, "device": args.device,
               "selected_step": best["env_steps"], "slices": slices, "updates": updates,
@@ -162,7 +173,8 @@ def run(args):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--task", choices=FLOORS, required=True)
+    p.add_argument("--task", choices=TRAINING_TASKS, required=True)
+    p.add_argument("--floor", type=float, help="source mean return required for qualification")
     p.add_argument("--source", choices=["s0", "s1"], required=True)
     p.add_argument("--algorithm", choices=["sac", "td3", "ppo", "d4pg"], required=True)
     p.add_argument("--seed", type=int, required=True)

@@ -6,7 +6,7 @@ from pathlib import Path
 from time import monotonic
 
 from .data import write_json
-from .expansion import FLOORS, evaluate, panel_seeds, qualify
+from .expansion import PILOT_TASKS, TRAINING_TASKS, evaluate, panel_seeds, qualify, source_floor
 from .expansion_env import create_env, native_env, source_bounds, source_feature
 from .policies import load_policy
 
@@ -39,15 +39,23 @@ def source_environment(task, source):
 
 
 def training_recipe(task, budget):
-    # Reacher has no archived recipe here. Its pilot explicitly tries the Cheetah settings.
-    origin = "CheetahRun" if task == "ReacherEasy" else task
-    template = ARCHIVE / f"sac__{origin}__seed0" / "run.json"
-    archived = json.loads(template.read_text())
+    if task in PILOT_TASKS:
+        from mujoco_playground.config import dm_control_suite_params
+        origin = task
+        template = dm_control_suite_params.__file__
+        config = dm_control_suite_params.brax_sac_config(task).to_dict()
+        network = config.pop("network_factory")
+    else:
+        # The production Reacher pool uses the archived Cheetah settings.
+        origin = "CheetahRun" if task == "ReacherEasy" else task
+        template = ARCHIVE / f"sac__{origin}__seed0" / "run.json"
+        archived = json.loads(template.read_text())
+        config, network = archived["config"], archived["network_factory"]
     epochs = max(1, (budget + MILLION - 1) // MILLION)
-    config = dict(archived["config"], num_timesteps=budget, num_evals=epochs + 1)
+    config.update(num_timesteps=budget, num_evals=epochs + 1)
     targets = [x * MILLION for x in (2, 3, 4, 5, 8, 10) if x * MILLION < budget]
     return dict(recipe_path=str(template), recipe_task=origin, config=config,
-                network_factory=archived["network_factory"], selection_budget_steps=targets + [budget])
+                network_factory=network, selection_budget_steps=targets + [budget])
 
 
 def train_source(task, source, seed, out, budget):
@@ -77,7 +85,8 @@ def train_source(task, source, seed, out, budget):
                 **recipe["config"])
 
 
-def evaluate_source(task, source, seed, out):
+def evaluate_source(task, source, seed, out, floor=None):
+    floor = source_floor(task, source, floor)
     started = monotonic()
     recipe = json.loads((out / "recipe.json").read_text())
     if (task, source, seed) != (recipe["task"], recipe["source"], recipe["seed"]):
@@ -101,7 +110,7 @@ def evaluate_source(task, source, seed, out):
         print(f"sac {task} {source} step={step} validation={evidence['mean_return']:.2f}", flush=True)
 
     best = max(slices, key=lambda item: item["mean_return"])
-    audit, episodes, behavior = qualify(load_policy(best["policy"]), task, source, seed, out)
+    audit, episodes, behavior = qualify(load_policy(best["policy"]), task, source, seed, out, floor=floor)
     training_seconds = slices[-1]["training_seconds"]
     evaluation_seconds = monotonic() - started
     write_json(out / "result.json", dict(
@@ -116,7 +125,8 @@ def evaluate_source(task, source, seed, out):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("mode", choices=("train", "evaluate"))
-    parser.add_argument("--task", choices=FLOORS, required=True)
+    parser.add_argument("--task", choices=TRAINING_TASKS, required=True)
+    parser.add_argument("--floor", type=float, help="source mean return required for evaluation")
     parser.add_argument("--source", choices=("s0", "s1"), required=True)
     parser.add_argument("--seed", type=int, required=True)
     parser.add_argument("--out", type=Path, required=True)
@@ -126,7 +136,7 @@ def main():
     if args.mode == "train":
         train_source(args.task, args.source, args.seed, out, args.budget)
     else:
-        evaluate_source(args.task, args.source, args.seed, out)
+        evaluate_source(args.task, args.source, args.seed, out, floor=args.floor)
 
 
 if __name__ == "__main__":
