@@ -105,7 +105,11 @@ def rank(catalog_path, requests_path, request, *, k, method, retrieval="rkme",
     if not 1 <= n <= len(paths):
         raise ValueError(f"episode budget must be in [1, {len(paths)}]")
     rng = np.random.default_rng(seed)
-    picked = rng.permutation(len(paths))[:n]
+    # A preselected paired panel preserves the original request's trajectory order.
+    if n == len(paths) and "reference_episode_indices" in entry:
+        picked = np.arange(n)
+    else:
+        picked = rng.permutation(len(paths))[:n]
     pool = _candidate_pool(catalog["policies"], pool_size, pool_seed)
     visible = _visible_length(user_prefix, h)
     if on_invalid == "raw" and retrieval != "rkme":
@@ -232,6 +236,8 @@ def rank(catalog_path, requests_path, request, *, k, method, retrieval="rkme",
                    "seed": seed, "horizon": h, "gamma": gamma,
                    "steps": None if m in ("rkme", "is", "wis", "pdis", "wpdis") else steps,
                    "device": device, "seconds": seconds}
+        if "reference_episode_indices" in entry:
+            runs[m]["reference_episode_indices"] = [entry["reference_episode_indices"][i] for i in picked]
         if m in (*RATIO_METHODS, *DICE_METHODS):
             runs[m]["candidates"] = candidates
         if m in ("dr", "wdr", "mrdr"):

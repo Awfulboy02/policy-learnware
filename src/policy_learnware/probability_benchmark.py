@@ -1,5 +1,6 @@
 """Prepare a fixed, expanded-permission DMC benchmark, then judge its stochastic policies."""
 import argparse
+import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -62,7 +63,18 @@ def prepare(args):
                parent_horizon=parent_h, parent_catalog=str(args.catalog.resolve()),
                execution="bounded_laplace", source_qualification="unmeasured")
     scale = args.scale if args.behavior_scale is None else args.behavior_scale
-    behavior = execution(source, args.logger, scale)
+    if args.logger_spec:
+        reference = read_json(args.logger_spec)
+        base = reference["policy"]
+        logger_name = reference["name"]
+        deterministic = (base["kind"] in ("frozen_torch", "brax_checkpoint") or
+                         (base["kind"] == "am10_bundle" and read_json(base["path"])["kind"] == "deterministic"))
+        if not deterministic:
+            raise ValueError("external logger must have a deterministic centre")
+        behavior = {"kind": "bounded_laplace", "base": base, "scale": scale}
+    else:
+        logger_name = args.logger
+        behavior = execution(source, logger_name, scale)
     actor = load_policy(behavior)
     result = {}
     dest = args.out.resolve()
@@ -75,20 +87,34 @@ def prepare(args):
         for query in args.request:
             panel = target_judge.request_panel(cat, manifest, query)
             group = next(g for g in manifest["groups"] if g["task_group"] == query)
-            resets = group["query_resets"][:args.episodes]
+            indices = args.query_indices if args.query_indices is not None else list(range(args.episodes))
+            if len(indices) != args.episodes or len(set(indices)) != len(indices):
+                raise ValueError("expected one distinct query episode index per requested episode")
+            resets = [group["query_resets"][i] for i in indices]
+            if args.query_indices is not None:
+                paths = requests[query]["episodes"]
+                for i, expected_reset in zip(indices, resets):
+                    with np.load(paths[i], allow_pickle=False) as archived:
+                        old = json.loads(str(archived["metadata_json"]))
+                    if old["requested_reset_seeds"] != [expected_reset]:
+                        raise ValueError(f"archived request/reset mismatch for {query} episode {i}")
             if len(resets) != args.episodes or not resets:
                 raise ValueError(f"{query} has too few archived query resets")
             # Use independent action noise while keeping the original query reset distribution.
             panel["policy_seeds"] = [
                 int(np.random.SeedSequence([args.seed, reset]).generate_state(1)[0])
                 for reset in resets]
+            if args.query_indices is not None:
+                panel["policy_seeds"] = [group["query_policy_seeds"][i] for i in indices]
             panel["resets"] = resets
             paths = log_episodes(stage/query, panel, actor)
             # Same resets and dynamics, and everywhere-positive bounded action densities
             # on a common compact action space, imply population domination for finite H.
             result[query] = dict(split=requests[query]["split"], behavior_policy=behavior,
-                                 behavior_parent=args.logger, common_support=True, occupancy_coverage=True,
+                                 behavior_parent=logger_name, common_support=True, occupancy_coverage=True,
                                  episodes=[str(dest/query/p) for p in paths])
+            if args.query_indices is not None:
+                result[query]["reference_episode_indices"] = indices
         write_json(stage/"catalog.json", cat)
         write_json(stage/"requests.json", {"requests": result})
         stage.rename(dest)
@@ -100,7 +126,10 @@ def main():
         p.add_argument("--"+field, type=Path, required=True)
     p.add_argument("--request", nargs="+", required=True)
     p.add_argument("--candidates", nargs="+", help="parent policy IDs; default: all")
-    p.add_argument("--logger", required=True, help="frozen reference policy for behavior data")
+    logger = p.add_mutually_exclusive_group(required=True)
+    logger.add_argument("--logger", help="in-pool frozen reference policy")
+    logger.add_argument("--logger-spec", type=Path, help="external deterministic reference: JSON with name and policy")
+    p.add_argument("--query-indices", nargs="+", type=int, help="match an archived request's exact episodes and reset seeds")
     p.add_argument("--episodes", type=int, default=4)
     p.add_argument("--scale", type=float, default=.35)
     p.add_argument("--behavior-scale", type=float)
