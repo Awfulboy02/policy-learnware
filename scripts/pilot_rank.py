@@ -124,7 +124,8 @@ def score_request(args):
         estimates = list(run["estimates"].values())
         result["n_estimates"] = len(estimates)
         result["nonfinite"] = sum(v is None for v in estimates)
-        result["outside_return_range"] = sum(v is not None and not 0 <= v <= run["horizon"]
+        max_return = float(np.sum(run["gamma"] ** np.arange(run["horizon"])))
+        result["outside_return_range"] = sum(v is not None and not 0 <= v <= max_return
                                              for v in estimates)
         result["request_seconds"] = run["seconds"]["request_call"]
         result["fresh_process_seconds"] = run["seconds"]["fresh_process"]

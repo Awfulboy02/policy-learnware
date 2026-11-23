@@ -9,6 +9,11 @@ import numpy as np
 from .data import episode_prefix, load_episode, read_json, write_json
 from .policies import load_policy
 from .rkme import Specification, distance, specify
+from .ratio import METHODS as RATIO_METHODS
+
+
+DICE_METHODS = ("dualdice", "bestdice", "finite_dualdice", "finite_bestdice")
+RANK_METHODS = ("rkme", "fqe", "am", *RATIO_METHODS, *DICE_METHODS)
 
 
 def _visible_length(prefix, horizon):
@@ -82,10 +87,18 @@ def build_catalog(source_path, settings_path, output, *, size=32, iterations=10,
 def rank(catalog_path, requests_path, request, *, k, method, retrieval="rkme",
          budget=None, steps=4000, seed=0, device="cpu", empirical=False,
          user_prefix=None, pool_size=None, pool_seed=0, on_invalid="abstain",
-         nested_random=False, progress=None):
+         nested_random=False, progress=None, folds=2, gamma=None, dice_holdout=0):
+    call_start = perf_counter()
     catalog = read_json(catalog_path)
     cfg = catalog["settings"]
-    h, gamma = cfg["horizon"], cfg["gamma"]
+    h = cfg["horizon"]
+    gamma = cfg["gamma"] if gamma is None else gamma
+    if not 0 <= gamma <= 1:
+        raise ValueError("gamma must lie in [0, 1]")
+    if retrieval == "rkme" and gamma != cfg["gamma"]:
+        raise ValueError("RKME retrieval requires specifications built with the requested gamma")
+    if method not in (*RANK_METHODS, "dr+wdr"):
+        raise ValueError(f"unknown estimator: {method}")
     entry = read_json(requests_path)["requests"][request]
     paths = entry["episodes"]
     n = len(paths) if budget is None else budget
@@ -101,7 +114,7 @@ def rank(catalog_path, requests_path, request, *, k, method, retrieval="rkme",
         raise ValueError(f"k must be in [1, {len(pool)}]")
     if method == "rkme" and retrieval != "rkme":
         raise ValueError("RKME-only selection requires RKME retrieval")
-    if method != "rkme" and steps < 1:
+    if method not in ("rkme", "is", "wis", "pdis", "wpdis") and steps < 1:
         raise ValueError("OPE requires positive optimization steps")
 
     start = perf_counter()
@@ -109,6 +122,8 @@ def rank(catalog_path, requests_path, request, *, k, method, retrieval="rkme",
     loaded = perf_counter()
     distances = {}
     if retrieval == "rkme":
+        if any("spec" not in catalog["policies"][name] for name in pool):
+            raise ValueError("RKME retrieval needs source specifications for the deployed policies")
         query = specify(episodes, np.asarray(cfg["mean"]), np.asarray(cfg["scale"]),
                         horizon=visible, gamma=gamma, bandwidth=cfg["bandwidth"],
                         size=None if empirical else catalog["size"],
@@ -132,48 +147,98 @@ def rank(catalog_path, requests_path, request, *, k, method, retrieval="rkme",
         raise ValueError(f"unknown retrieval {retrieval}")
     retrieved = perf_counter()
 
-    estimates = {}
+    methods = ("dr", "wdr") if method == "dr+wdr" else (method,)
+    reports = {m: {} for m in methods}
     fit_time, candidate_times = 0.0, {}
-    if method == "rkme":
-        ranking = shortlist
-    else:
-        from .ope import fit_am, fit_fqe
-        options = dict(steps=steps, seed=seed, device=device)
-        if method == "am":
-            t = perf_counter()
-            model = fit_am(episodes, h, **options)
-            if device.startswith("cuda"):
-                import torch
-                torch.cuda.synchronize(device)
-            fit_time = perf_counter() - t
-            initial = np.stack([e.obs[0] for e in episodes])
+    options = dict(steps=steps, seed=seed, device=device)
+
+    if method == "am":
+        from .ope import fit_am
+        t = perf_counter()
+        model = fit_am(episodes, h, **options)
+        initial = np.stack([e.obs[0] for e in episodes])
+        if device.startswith("cuda"):
+            import torch
+            torch.cuda.synchronize(device)
+        fit_time = perf_counter() - t
+
+    if dice_holdout < 0 or (dice_holdout and (method not in DICE_METHODS or dice_holdout >= n)):
+        raise ValueError("DICE holdout must leave at least one training episode in the request budget")
+    reason = None
+    behavior = None
+    if methods[0] in RATIO_METHODS:
+        if any(ep.behavior_log_prob is None for ep in episodes):
+            reason = "missing behavior_log_prob for the recorded actions"
+        elif entry.get("common_support") is not True:
+            reason = "common action support is not established"
+        elif method == "mrdr" and "behavior_policy" not in entry:
+            reason = "continuous MRDR requires the logging action distribution"
+        elif method == "mrdr":
+            behavior = load_policy(entry["behavior_policy"], seed=seed)
+    elif method in DICE_METHODS and entry.get("occupancy_coverage") is not True:
+        reason = "target occupancy coverage is not established for this dataset"
+
+    if method != "rkme":
         for name in shortlist:
             t = perf_counter()
-            policy = load_policy(catalog["policies"][name]["policy"], seed=seed)
-            if method == "fqe":
-                estimates[name] = fit_fqe(episodes, policy, h, gamma, **options)
-            elif method == "am":
-                estimates[name] = model.value(policy, initial, h, gamma)
+            if reason:
+                batch = {m: {"status": "unavailable", "reason": reason, "value": None} for m in methods}
             else:
-                raise ValueError(f"unknown estimator {method}")
+                policy = load_policy(catalog["policies"][name]["policy"], seed=seed)
+                if methods[0] in RATIO_METHODS:
+                    from .continuous_ratio import estimate_ratios
+                    batch = estimate_ratios(episodes, policy, methods=methods, horizon=h, gamma=gamma,
+                                            folds=folds, behavior=behavior, **options)
+                elif method in DICE_METHODS:
+                    from .continuous_dice import estimate_dice
+                    train = episodes[:n - dice_holdout]
+                    validation = episodes[n - dice_holdout:]
+                    batch = {method: estimate_dice(train, policy, method=method, horizon=h, gamma=gamma,
+                                                   validation_episodes=validation, **options)}
+                else:
+                    if method == "am":
+                        value = model.value(policy, initial, h, gamma, seed=seed)
+                    else:
+                        from .ope import fit_fqe
+                        value = fit_fqe(episodes, policy, h, gamma, **options)
+                    batch = {method: {"status": "ok", "value": value} if np.isfinite(value)
+                             else {"status": "unavailable", "reason": "nonfinite estimate", "value": None}}
+            for m in methods:
+                reports[m][name] = batch[m]
             candidate_times[name] = perf_counter() - t
             if progress is not None:
                 progress(len(candidate_times), len(shortlist), name)
-        estimates = {name: value if np.isfinite(value) else None for name, value in estimates.items()}
-        if any(value is None for value in estimates.values()):
-            ranking = []
-        else:
+
+    seconds = {"read_user_data": loaded - start, "retrieval": retrieved - loaded,
+               "am_fit": fit_time, "by_candidate": candidate_times, "total": perf_counter() - start}
+    runs = {}
+    for m, candidates in reports.items():
+        estimates = {name: r["value"] for name, r in candidates.items()}
+        if m == "rkme":
+            ranking = shortlist
+        elif all(r["status"] == "ok" for r in candidates.values()):
             ranking = sorted(shortlist, key=lambda name: (-estimates[name], name))
-    selected = ranking[0] if ranking else (shortlist[0] if on_invalid == "raw" else None)
-    status = "ok" if ranking else ("raw_fallback" if selected else "unavailable")
-    return {"request": request, "split": entry["split"], "pool": pool, "shortlist": shortlist,
-            "selected": selected, "status": status, "ranking": ranking, "distances": distances,
-            "estimates": estimates, "method": method, "retrieval": retrieval,
-            "query_kind": ("empirical" if empirical else "reduced") if retrieval == "rkme" else None,
-            "episode_indices": picked.tolist(), "source_prefix": catalog.get("source_prefix", h),
-            "user_prefix": visible, "source_budget": catalog.get("source_budget"),
-            "task": cfg.get("task"), "on_invalid": on_invalid, "pool_seed": pool_seed, "seed": seed, "horizon": h, "gamma": gamma,
-            "steps": steps if method != "rkme" else None, "device": device,
-            "seconds": {"read_user_data": loaded - start, "retrieval": retrieved - loaded,
-                        "am_fit": fit_time, "by_candidate": candidate_times,
-                        "total": perf_counter() - start}}
+        else:
+            ranking = []
+        selected = ranking[0] if ranking else (shortlist[0] if on_invalid == "raw" else None)
+        status = "ok" if ranking else ("raw_fallback" if selected else "unavailable")
+        runs[m] = {"request": request, "split": entry["split"], "pool": pool, "shortlist": shortlist,
+                   "selected": selected, "status": status, "ranking": ranking, "distances": distances,
+                   "estimates": estimates, "method": m, "retrieval": retrieval,
+                   "query_kind": ("empirical" if empirical else "reduced") if retrieval == "rkme" else None,
+                   "episode_indices": picked.tolist(), "source_prefix": catalog.get("source_prefix", h),
+                   "user_prefix": visible, "source_budget": catalog.get("source_budget"),
+                   "task": cfg.get("task"), "on_invalid": on_invalid, "pool_seed": pool_seed,
+                   "seed": seed, "horizon": h, "gamma": gamma,
+                   "steps": None if m in ("rkme", "is", "wis", "pdis", "wpdis") else steps,
+                   "device": device, "seconds": seconds}
+        if m in (*RATIO_METHODS, *DICE_METHODS):
+            runs[m]["candidates"] = candidates
+        if m in ("dr", "wdr", "mrdr"):
+            runs[m]["folds"] = folds
+        if m in DICE_METHODS:
+            runs[m]["dice_holdout"] = dice_holdout
+        if len(methods) > 1:
+            runs[m]["shared_timing_methods"] = list(methods)
+    seconds["request_call"] = perf_counter() - call_start
+    return runs if len(methods) > 1 else runs[method]

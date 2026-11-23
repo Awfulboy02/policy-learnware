@@ -13,7 +13,7 @@ def request_panel(catalog, manifest, request):
     contract = manifest["task_contract"]
     group = next(g for g in manifest["groups"] if g["task_group"] == request)
     settings = catalog["settings"]
-    if contract["task"] != settings["task"] or contract["horizon"] != settings["horizon"]:
+    if contract["task"] != settings["task"] or contract["horizon"] != catalog.get("parent_horizon", settings["horizon"]):
         raise ValueError("catalog and target task/horizon differ")
     resets, policy_seeds = group["effect_resets"], group["effect_policy_seeds"]
     if len(set(resets)) != 8 or len(resets) != len(policy_seeds) or len(resets) != 8:
@@ -21,7 +21,7 @@ def request_panel(catalog, manifest, request):
     if set(resets).intersection(group["query_resets"]):
         raise ValueError("target judge and expert logs share a reset")
     return dict(task=contract["task"], request=request, config=contract["config"],
-                horizon=contract["horizon"], action_dim=contract["action_dim"],
+                horizon=settings["horizon"], action_dim=contract["action_dim"],
                 reset_sampler=group["environment"]["reset_sampler"],
                 resets=resets, policy_seeds=policy_seeds)
 
@@ -71,16 +71,28 @@ class PairedEnvironment:
         self.step = jax.jit(jax.vmap(env.step))
         self.actual_seeds = actual_seeds
 
-    def rollout(self, policy, panel):
+    def rollout(self, policy, panel, record=None):
+        """Optionally record behavior transitions for the disjoint query panel."""
         state = self.initial
         n, horizon = len(panel["resets"]), panel["horizon"]
         lengths = np.full(n, horizon)
         ended = np.zeros(n, dtype=bool)
         rewards = np.empty((n, horizon), dtype=np.float32)
+        stochastic = hasattr(policy, "sample_with_log_prob")
+        if record is not None and not stochastic:
+            raise ValueError("behavior logging requires a policy with a known action density")
+        if stochastic:
+            streams = [np.random.default_rng(seed) for seed in panel["policy_seeds"]]
         for t in range(horizon):
             obs = np.asarray(state.obs)
             # Mask only lanes that have already completed their actual episode.
-            actions = np.asarray(policy(np.where(ended[:, None], 0., obs)), dtype=np.float32)
+            x = np.where(ended[:, None], 0., obs)
+            if record is not None:
+                actions, log_prob = policy.sample_with_log_prob(x, streams)
+            elif stochastic:
+                actions = policy.sample(x, streams)
+            else:
+                actions = np.asarray(policy(x), dtype=np.float32)
             if (actions.shape != (n, panel["action_dim"]) or not np.isfinite(actions).all()
                     or np.max(np.abs(actions)) > 1.00001):
                 raise ValueError("invalid frozen target action")
@@ -88,6 +100,8 @@ class PairedEnvironment:
             reward = np.asarray(state.reward).reshape(n)
             if not np.isfinite(reward[~ended]).all() or not np.isfinite(np.asarray(state.obs)[~ended]).all():
                 raise ValueError("nonfinite native target transition")
+            if record is not None:
+                record(obs, actions, np.asarray(state.obs), log_prob)
             rewards[:, t] = reward
             cutoff = np.asarray(state.info.get("truncation", state.info.get("truncated", False)), dtype=bool)
             if t + 1 < horizon and np.any(cutoff & ~ended):
@@ -142,9 +156,9 @@ def run(args):
         if dest.is_dir() and all(p.is_file() for p in episode_paths(dest)):
             continue
         spec = catalog["policies"][name]["policy"]
-        if not (spec["kind"] == "frozen_torch" or
+        if not (spec["kind"] in {"frozen_torch", "bounded_laplace"} or
                 (spec["kind"] == "brax_checkpoint" and spec.get("deterministic") is True)):
-            raise ValueError("this batched judge accepts deterministic production candidates only")
+            raise ValueError("this batched judge expects a production policy or a bounded stochastic execution")
         if env is None:
             env = PairedEnvironment(panel)
         episodes = env.rollout(load_policy(spec), panel)

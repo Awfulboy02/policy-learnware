@@ -46,6 +46,27 @@ policy-learnware full-pool --panel panel.json --method wdr --folds 2 --out runs/
 
 原方法来源包括 [DR](https://proceedings.mlr.press/v48/jiang16.html)、[WDR](https://proceedings.mlr.press/v48/thomasa16.html)、[MRDR](https://proceedings.mlr.press/v80/farajtabar18a.html)、[DualDICE](https://papers.neurips.cc/paper_files/paper/2019/hash/cf9a242b70f45317ffd281241fa66502-Abstract.html) 和 [BestDICE](https://arxiv.org/abs/2007.03438)。
 
+### 连续控制的全池 OPE
+
+用 `rank --retrieval all` 从正式 catalog 读取冻结权重和本地日志，逐候选计算动作概率或占用比。连续概率面板以一份确定性权重为行为参考，用截断到动作区间的独立 Laplace 分布采集真实动作及联合对数密度。候选按其各自权重使用同种执行分布，独立裁判从保留的初态采样。随机执行对应新的候选 ID；生成的 catalog 只用于全池或随机短名单，来源资格和 RKME 需按该执行方式另行评测、构建。
+
+```sh
+python -m policy_learnware.probability_benchmark \
+  --catalog "$POOL/catalog.json" --requests "$USERS/requests.json" --manifest "$TASK_MANIFEST" \
+  --request "$QUERY" --logger "$LOGGER_ID" --episodes 4 --scale 0.35 --out "$PANEL"
+policy-learnware rank --retrieval all --method dr+wdr --folds 2 \
+  --catalog "$PANEL/catalog.json" --requests "$PANEL/requests.json" --request "$QUERY" --out "$RUN/dr_pair"
+policy-learnware score --ranking "$RUN/dr_pair/wdr.json" --truth "$PANEL/judge/truth.json" --out "$RUN/wdr_score.json"
+```
+
+准备命令默认评测全池。用 `--candidates ID1 ID2` 可只取部分已有权重，`--horizon` 可指定较短的逻辑测试时域。方法与权限如下。
+
+- `is, wis, pdis, wpdis` 需要日志动作的真实 `behavior_log_prob`、候选联合密度及共同支撑。输出 ESS、零分母和下溢诊断。
+- `dr, wdr` 加入按完整轨迹分折的连续 FQE critic；`dr+wdr` 在同一次调用中共用每折拟合，输出两份独立排名及同一组合耗时。单列方法计时时分别调用。
+- `mrdr` 需要请求中的真实 `behavior_policy` 以便在日志状态上采样。连续实现按序贯 MRDR 式（15）展开后的方差目标训练专用 critic。
+- `dualdice, bestdice` 使用 `--gamma` 指定小于 1 的折扣。`finite_dualdice, finite_bestdice` 是对应的不折扣有限时域变体。两者只读初态、转移、奖励及候选动作，要求请求数据覆盖目标占用。可用 `--dice-holdout 1` 从同一日志预算留出一局计算流残差。
+- `fqe, am` 同样可以评测随机候选。请求计时 `seconds.request_call` 包含元数据、策略加载和估值。候选不可估时在排名中保留具体原因，独立 `score` 另报估值的有限数目和对应 MAE。
+
 ## 运行
 
 Python 3.10+、NumPy 和 PyTorch。在仓库根目录可用 `python -m pip install -e .` 安装命令入口。已有依赖的环境也可用 `PYTHONPATH=src python -m policy_learnware.cli` 调用相同命令。

@@ -16,6 +16,7 @@ class Episode:
     terminated: np.ndarray
     truncated: np.ndarray
     next_valid: np.ndarray | None = None
+    behavior_log_prob: np.ndarray | None = None
 
 
 def read_json(path):
@@ -58,7 +59,8 @@ def load_episode(path, horizon=None):
             valid[-1] = False
         else:
             raise ValueError(f"{path} needs its final successor or a known terminal/horizon")
-        return Episode(s, a, r, nxt, term, trunc, valid)
+        log_prob = raw["behavior_log_prob"].reshape(n) if "behavior_log_prob" in raw else None
+        return Episode(s, a, r, nxt, term, trunc, valid, log_prob)
 
 
 def episode_prefix(episode, length):
@@ -71,4 +73,5 @@ def episode_prefix(episode, length):
     truncated[-1] = True
     return Episode(episode.obs[:length], episode.actions[:length], episode.rewards[:length],
                    episode.next_obs[:length], episode.terminated[:length], truncated,
-                   None if episode.next_valid is None else episode.next_valid[:length])
+                   None if episode.next_valid is None else episode.next_valid[:length],
+                   None if episode.behavior_log_prob is None else episode.behavior_log_prob[:length])

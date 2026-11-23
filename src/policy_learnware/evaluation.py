@@ -36,6 +36,8 @@ def score_returns(run, rows):
     best = max(values[name] for name in run["pool"])
     recalled = max(values[name] for name in run["shortlist"])
     chosen = values.get(run["selected"])
+    estimates = run.get("estimates", {})
+    errors = [abs(value - values[name]) for name, value in estimates.items() if value is not None and np.isfinite(value)]
     setting = {"task": run.get("task"), "split": run.get("split"), "method": run["method"],
                "retrieval": run.get("retrieval"), "horizon": h, "gamma": gamma,
                "pool_size": len(run["pool"]), "k": len(run["shortlist"]),
@@ -44,9 +46,15 @@ def score_returns(run, rows):
                "source_budget": run.get("source_budget"), "device": run.get("device"),
                "steps": run.get("steps"), "query_kind": run.get("query_kind"),
                "on_invalid": run.get("on_invalid"), "folds": run.get("folds")}
+    if "dice_holdout" in run:
+        setting["dice_holdout"] = run["dice_holdout"]
+    if "shared_timing_methods" in run:
+        setting["shared_timing_methods"] = "+".join(run["shared_timing_methods"])
     return {"request": run["request"], "method": run["method"], "selected": run["selected"],
             "setting": setting, "status": run.get("status", "ok"),
-            "chosen_return": chosen, "request_seconds": run.get("seconds", {}).get("total"),
+            "n_estimates": len(estimates), "n_finite": len(errors),
+            "finite_mae": float(np.mean(errors)) if errors else None,
+            "chosen_return": chosen, "request_seconds": run.get("seconds", {}).get("request_call", run.get("seconds", {}).get("total")),
             "recall_loss": best - recalled, "rerank_loss": None if chosen is None else recalled - chosen,
             "total_regret": None if chosen is None else best - chosen,
             "expert_gap": values["__expert__"] - chosen if chosen is not None and "__expert__" in values else None,

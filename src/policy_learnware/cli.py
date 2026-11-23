@@ -5,7 +5,7 @@ import numpy as np
 
 from . import ringtrack, walker
 from .data import write_json
-from .pipeline import build_catalog, rank
+from .pipeline import RANK_METHODS, build_catalog, rank
 
 
 def main(argv=None):
@@ -36,7 +36,10 @@ def main(argv=None):
     p.add_argument("--requests", type=Path, required=True)
     p.add_argument("--request", required=True)
     p.add_argument("--k", type=int, default=2)
-    p.add_argument("--method", choices=["rkme", "fqe", "am"], required=True)
+    p.add_argument("--dice-holdout", type=int, default=0, help="reserve this many selected episodes for flow diagnostics")
+    p.add_argument("--gamma", type=float, help="evaluation discount; defaults to catalog settings")
+    p.add_argument("--folds", type=int, default=2, help="complete episode folds for DR estimators")
+    p.add_argument("--method", choices=(*RANK_METHODS, "dr+wdr"), required=True)
     p.add_argument("--retrieval", choices=["rkme", "random", "all"], default="rkme")
     p.add_argument("--budget", type=int)
     p.add_argument("--user-prefix", type=int, help="visible transitions; deployment horizon stays fixed")
@@ -89,8 +92,13 @@ def main(argv=None):
         result = rank(args.catalog, args.requests, args.request, k=args.k, method=args.method,
                       retrieval=args.retrieval, budget=args.budget, steps=args.steps,
                       seed=args.seed, device=args.device, empirical=args.empirical, pool_size=args.pool_size,
-                      pool_seed=args.pool_seed, user_prefix=args.user_prefix, on_invalid=args.on_invalid)
-        write_json(args.out, result)
+                      pool_seed=args.pool_seed, user_prefix=args.user_prefix, on_invalid=args.on_invalid,
+                      gamma=args.gamma, folds=args.folds, dice_holdout=args.dice_holdout)
+        if args.method == "dr+wdr":
+            for method, run in result.items():
+                write_json(args.out / f"{method}.json", run)
+        else:
+            write_json(args.out, result)
     elif args.command == "full-pool":
         from .panel import rank_panel
         write_json(args.out, rank_panel(args.panel, args.method, args.folds, args.seed))

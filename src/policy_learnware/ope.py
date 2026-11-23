@@ -46,12 +46,14 @@ def _network(inputs, outputs, seed, device):
     return net.to(device)
 
 
-def _actions(policy, obs):
-    actions = np.asarray(policy(obs.detach().cpu().numpy()), dtype=np.float32)
+def _actions(policy, obs, rng):
+    batch = obs.detach().cpu().numpy()
+    actions = policy.sample(batch, rng) if hasattr(policy, "sample") else policy(batch)
+    actions = np.asarray(actions, dtype=np.float32)
     return torch.as_tensor(actions, device=obs.device).reshape(len(obs), -1)
 
 
-def fit_fqe(episodes, policy, horizon, gamma, *, steps=4000, seed=0, device="cpu"):
+def fit_fqe_critic(episodes, policy, horizon, gamma, *, steps=4000, seed=0, device="cpu"):
     """Fit time-conditioned Q using the candidate's actions and logged rewards."""
     obs, actions, rewards, next_obs, terminal, time, _ = _transitions(episodes, horizon, device)
     inputs = torch.cat((obs, actions), dim=1)
@@ -68,6 +70,9 @@ def fit_fqe(episodes, policy, horizon, gamma, *, steps=4000, seed=0, device="cpu
     opt = torch.optim.Adam(net.parameters(), lr=1e-3)
     rng = np.random.default_rng(seed)
 
+    # Use a separate stream so action noise is independent of the minibatch draw.
+    action_rng = np.random.default_rng([seed, 1])
+
     def q(model, x, t):
         features = torch.cat([x, (t / horizon).unsqueeze(1)], dim=1)
         return baseline[horizon - t] + reward_scale * model(features).flatten()
@@ -79,7 +84,7 @@ def fit_fqe(episodes, policy, horizon, gamma, *, steps=4000, seed=0, device="cpu
             mask = continuing[i]
             if mask.any():
                 nxt = next_obs[i[mask]]
-                x = (torch.cat((nxt, _actions(policy, nxt)), dim=1) - center) / scale
+                x = (torch.cat((nxt, _actions(policy, nxt, action_rng)), dim=1) - center) / scale
                 target[mask] += gamma * q(target_net, x, time[i[mask]] + 1)
         loss = ((q(net, inputs[i], time[i]) - target) / reward_scale).square().mean()
         opt.zero_grad()
@@ -88,11 +93,32 @@ def fit_fqe(episodes, policy, horizon, gamma, *, steps=4000, seed=0, device="cpu
         if (step + 1) % 10 == 0:
             target_net.load_state_dict(net.state_dict())
 
-    initial = torch.as_tensor(np.stack([e.obs[0] for e in episodes]),
-                              dtype=obs.dtype, device=device)
-    with torch.no_grad():
-        x = (torch.cat((initial, _actions(policy, initial)), dim=1) - center) / scale
-        return q(net, x, torch.zeros(len(initial), dtype=torch.long, device=device)).mean().item()
+    @torch.no_grad()
+    def predict(states, actions, times):
+        states = torch.as_tensor(states, dtype=obs.dtype, device=device)
+        actions = torch.as_tensor(actions, dtype=obs.dtype, device=device).reshape(len(states), -1)
+        times = torch.as_tensor(times, dtype=torch.long, device=device)
+        inputs = (torch.cat((states, actions), dim=1) - center) / scale
+        return q(net, inputs, times).cpu().numpy()
+
+    return predict
+
+
+def expected_q(predict, states, times, policy, rng, draws=8):
+    """Integrate over stochastic candidate actions, using one call for deterministic actors."""
+    if not hasattr(policy, "sample"):
+        return predict(states, policy(states), times)
+    samples = np.repeat(states, draws, axis=0)
+    actions = policy.sample(samples, rng)
+    values = predict(samples, actions, np.repeat(times, draws))
+    return values.reshape(len(states), draws).mean(axis=1)
+
+
+def fit_fqe(episodes, policy, horizon, gamma, *, steps=4000, seed=0, device="cpu"):
+    predict = fit_fqe_critic(episodes, policy, horizon, gamma, steps=steps, seed=seed, device=device)
+    initial = np.asarray([e.obs[0] for e in episodes], dtype=np.float32)
+    values = expected_q(predict, initial, np.zeros(len(initial), int), policy, np.random.default_rng([seed, 2]))
+    return float(values.mean())
 
 
 @dataclass
@@ -105,14 +131,15 @@ class ApproximateModel:
     has_terminal: bool
 
     @torch.no_grad()
-    def value(self, policy, initial_states, horizon, gamma):
+    def value(self, policy, initial_states, horizon, gamma, *, seed=0):
         """Roll out mean learned dynamics, weighting future rewards by survival."""
         state = torch.as_tensor(initial_states, dtype=self.center.dtype, device=self.center.device)
+        rng = np.random.default_rng(seed)
         weight = torch.ones(len(state), device=state.device)
         total = torch.zeros_like(weight)
         size = state.shape[1]
         for _ in range(horizon):
-            x = torch.cat((state, _actions(policy, state)), dim=1)
+            x = torch.cat((state, _actions(policy, state, rng)), dim=1)
             pred = self.net((x - self.center) / self.scale)
             output = pred[:, :size + 1] * self.output_scale + self.output_center
             total += weight * output[:, size]

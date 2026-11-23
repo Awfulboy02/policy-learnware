@@ -195,6 +195,10 @@ def _compute(trajectories, horizon, gamma, method, support_check, critic=None):
                 value = (discount @ rewards) @ weights[-1]
             else:
                 value = discount @ (weights * rewards).sum(axis=1)
+        if method in ("is", "pdis", "dr", "mrdr"):
+            diag["all_final_weights_zero"] = not bool(weights[-1].any())
+            diag["terminal_weights_underflowed"] = int(np.count_nonzero(
+                np.isfinite(logs[-1]) & (weights[-1] == 0)))
         if not np.isfinite(value):
             raise ValueError("nonfinite value estimate")
         return dict(status="ok", value=float(value), **diag)
