@@ -113,3 +113,11 @@ python -m policy_learnware.expansion_report runs/cheetah-s0-sac-r23 \
 预算是同一次训练的累计真实环境步数。切片向上对齐到向量批次，PPO 另对齐到完整 rollout，`recipe.json` 保留请求值与实际值。每个切片保存可独立加载的冻结 actor 和验证回报，训练继续沿用原来的优化器及训练状态。按验证均值选一个快照，平分时取较早者，再用 16 个独立回合与来源门槛比较。通过后生成独立的规约轨迹和共同保留初态上的行为诊断轨迹。四组数据分别用于选择、复核、规约、行为比较。训练折扣为 0.99，准入使用未折扣的完整回合累计奖励。单次运行的输出目录需为新目录，快照用于部署和评估。
 
 每次传入一个或多个独立运行目录给 `expansion_report`。汇总中的单卡训练小时包含未达标训练，GPU 训练小时与整次训练及评估的墙钟时间分别计量。输出的 `<任务>/source.json` 可直接传给 `policy-learnware specify` 并配用同任务的 settings。可选行为比较按相同来源和接近的复核回报组成策略对，报告动作 MSE、两组保留轨迹各自的占用 MMD，并按控制时间段记录 Cheetah 向前速度。
+
+## 三任务开发集 Top-k 实验
+
+`scripts/dev4_pilot.py --root RUN init` 从每任务 20 个开发条件中按 s0 混合权重分四组，各取组内中位条件，并将归档路径、候选数和估计器参数写入 `RUN/manifest.json`。裁判通过 `python -m policy_learnware.target_judge run` 按请求读取独立的 8 个 effect resets，为新 catalog 的确定性策略保存配对逐局奖励。每个请求的八局共享初态按相同顺序用于全部候选。通过 `index` 生成兼容现有评分接口的 `truth.json`。
+
+每个排名进程仅接收来源 catalog 和用户请求索引。Raw RKME、两种 Top-k 召回配合 FQE/AM（k=1/2/4/8）、全池 FQE/AM 共 19 个配置独立计时，方法顺序按请求固定随机化。随机短名单按同一排列截取。k=200 对应直接全池估值，两种召回在这一点覆盖相同候选。计时分别记录请求调用与整个新进程的墙钟，包含本地共享盘读写，文件系统缓存沿用操作系统设置。裁判与计时使用独立设备。
+
+从运行目录执行 `python3 code/scripts/dev4_pilot.py --root . status` 查看两类任务和失败日志路径。排名和目标面板全部完成后，`finalize` 自动产出逐请求 `scores/`、按任务与配置汇总的 `summary.json` 和最终状态 `final.json`。

@@ -81,7 +81,8 @@ def build_catalog(source_path, settings_path, output, *, size=32, iterations=10,
 
 def rank(catalog_path, requests_path, request, *, k, method, retrieval="rkme",
          budget=None, steps=4000, seed=0, device="cpu", empirical=False,
-         user_prefix=None, pool_size=None, pool_seed=0, on_invalid="abstain"):
+         user_prefix=None, pool_size=None, pool_seed=0, on_invalid="abstain",
+         nested_random=False, progress=None):
     catalog = read_json(catalog_path)
     cfg = catalog["settings"]
     h, gamma = cfg["horizon"], cfg["gamma"]
@@ -119,7 +120,12 @@ def rank(catalog_path, requests_path, request, *, k, method, retrieval="rkme",
             distances[name] = distance(query, spec)
         shortlist = sorted(pool, key=lambda name: (distances[name], name))[:k]
     elif retrieval == "random":
-        shortlist = rng.choice(pool, size=k, replace=False).tolist()
+        if nested_random:
+            # Pair different k and estimators on one permutation per request.
+            draw = np.random.default_rng([seed, *request.encode("utf-8")])
+            shortlist = draw.permutation(pool)[:k].tolist()
+        else:
+            shortlist = rng.choice(pool, size=k, replace=False).tolist()
     elif retrieval == "all":
         shortlist = pool
     else:
@@ -151,6 +157,8 @@ def rank(catalog_path, requests_path, request, *, k, method, retrieval="rkme",
             else:
                 raise ValueError(f"unknown estimator {method}")
             candidate_times[name] = perf_counter() - t
+            if progress is not None:
+                progress(len(candidate_times), len(shortlist), name)
         estimates = {name: value if np.isfinite(value) else None for name, value in estimates.items()}
         if any(value is None for value in estimates.values()):
             ranking = []

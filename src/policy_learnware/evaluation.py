@@ -6,6 +6,11 @@ from .data import read_json
 
 def score(ranking_path, truth_path):
     run = read_json(ranking_path)
+    return score_returns(run, read_episode_returns(run, truth_path))
+
+
+def read_episode_returns(run, truth_path):
+    """Read an independent judge panel once for rankings over the same request and pool."""
     panel = read_json(truth_path)["requests"][run["request"]]
     h, gamma = run["horizon"], run["gamma"]
     discount = gamma ** np.arange(h, dtype=float)
@@ -22,6 +27,11 @@ def score(ranking_path, truth_path):
                     raise ValueError(f"{path} is incomplete for horizon {h}")
                 returns.append(float(r @ discount[:len(r)]))
         rows[name] = returns
+    return rows
+
+
+def score_returns(run, rows):
+    h, gamma = run["horizon"], run["gamma"]
     values = {name: float(np.mean(v)) for name, v in rows.items()}
     best = max(values[name] for name in run["pool"])
     recalled = max(values[name] for name in run["shortlist"])
