@@ -7,7 +7,7 @@ from time import monotonic
 
 from .data import write_json
 from .expansion import PILOT_TASKS, TRAINING_TASKS, evaluate, panel_seeds, qualify, source_floor
-from .expansion_env import create_env, native_env, source_bounds, source_feature
+from .expansion_env import FISH_BODY_SCALE, create_env, native_env, source_bounds, source_feature
 from .policies import load_policy
 
 
@@ -19,9 +19,12 @@ def source_environment(task, source):
     import jax
     from mujoco_playground._src.wrapper import Wrapper
 
-    env = native_env(task)
+    env = native_env(task, source)
+    bounds = source_bounds(task, source)
+    if bounds is None:
+        return env
     feature = source_feature(task, env)
-    low, high = source_bounds(task, source)
+    low, high = bounds
 
     class SourceReset(Wrapper):
         def reset(self, key):
@@ -65,6 +68,8 @@ def train_source(task, source, seed, out, budget):
     recipe = training_recipe(task, budget)
     recipe.update(task=task, source=source, seed=seed, algorithm="sac", initialization="random",
                   source_bounds=source_bounds(task, source), deployment="deterministic")
+    if task == "FishSwim":
+        recipe["fish_body_mass_inertia_scale"] = FISH_BODY_SCALE[source]
     out.mkdir(parents=True, exist_ok=True)
     with (out / "recipe.json").open("x") as stream:
         json.dump(recipe, stream, indent=2)

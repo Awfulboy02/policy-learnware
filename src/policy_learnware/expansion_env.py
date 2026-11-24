@@ -3,23 +3,39 @@ from functools import lru_cache
 
 import numpy as np
 
+FISH_BODY_SCALE = {"s0": 1., "s1": .75}
+
 
 def source_bounds(task, source):
+    if task == "FishSwim":
+        return None  # Both dynamics use the full native reset distribution.
     if task == "CartpoleSwingup":
         # Native reset angle = pi + N(0, .01**2). Split by magnitude at its median.
         boundary = 0.006744897501960817
         return {"s0": (0., boundary), "s1": (boundary, np.pi)}[source]
     limit = {"CheetahRun": np.pi, "WalkerWalk": 1.000001,
-             "ReacherEasy": 1.0, "FingerTurnHard": 1.0}[task]
+             "ReacherEasy": 1.0, "ReacherHard": 1.0, "FingerTurnHard": 1.0,
+             "FingerSpin": np.pi, "HopperHop": np.pi}[task]
     return {"s0": (-limit, 0.0), "s1": (0.0, limit)}[source]
 
 
-def native_env(task):
+def native_env(task, source="s0"):
     from mujoco_playground import registry
 
     config = registry.get_default_config(task)
     config.update({"action_repeat": 1, "vision": False, "episode_length": 1000})
-    return registry.load(task, config=config)
+    env = registry.load(task, config=config)
+    if task == "FishSwim" and FISH_BODY_SCALE[source] != 1.:
+        import mujoco
+        from mujoco import mjx
+
+        model = env.mj_model
+        bodies = [model.body(name).id for name in ("torso", "tail1", "tail2", "finright", "finleft")]
+        model.body_mass[bodies] *= FISH_BODY_SCALE[source]
+        model.body_inertia[bodies] *= FISH_BODY_SCALE[source]
+        mujoco.mj_setConst(model, mujoco.MjData(model))
+        env._mjx_model = mjx.put_model(model)
+    return env
 
 
 def source_feature(task, env):
@@ -30,18 +46,26 @@ def source_feature(task, env):
     if task == "CartpoleSwingup":
         hinge = int(env.mj_model.joint("hinge_1").qposadr[0])
         return lambda state: abs(state.data.qpos[hinge] - np.pi)
-    if task == "ReacherEasy":
+    if task in ("ReacherEasy", "ReacherHard"):
         target = int(env.mj_model.body("target").mocapid[0])
         return lambda state: state.data.mocap_pos[target, 0]
+    if task in ("FingerSpin", "HopperHop"):
+        joint = "hinge" if task == "FingerSpin" else "rooty"
+        index = int(env.mj_model.joint(joint).qposadr[0])
+        return lambda state: state.data.qpos[index]
     index = {"CheetahRun": 3, "WalkerWalk": 0}[task]
     return lambda state: state.obs[index]
 
 
 @lru_cache(maxsize=3)
-def _native_task(task):
+def _native_task(task, physics_source):
     import jax
 
-    env = native_env(task)
+    env = native_env(task, physics_source)
+    step_batch = jax.jit(jax.vmap(env.step))
+    if task == "FishSwim":
+        reset_batch = jax.jit(jax.vmap(lambda seeds: env.reset(jax.random.PRNGKey(seeds[0]))))
+        return env, reset_batch, step_batch
     reset_feature = source_feature(task, env)
 
     def sample_source(seeds, lower, upper):
@@ -58,7 +82,7 @@ def _native_task(task):
         return state, accepted
 
     reset_batch = jax.jit(jax.vmap(sample_source, in_axes=(0, None, None)))
-    return env, reset_batch, jax.jit(jax.vmap(env.step))
+    return env, reset_batch, step_batch
 
 
 class _SourceEnv:
@@ -66,7 +90,7 @@ class _SourceEnv:
 
     def __init__(self, task, source, num_envs, seed):
         self.bounds = source_bounds(task, source)
-        native, self._sample, self._step = _native_task(task)
+        native, self._sample, self._step = _native_task(task, source if task == "FishSwim" else "s0")
         self.action_size = native.action_size
         self.control_dt = float(native.dt)
         self._speed_index = (int(native.mj_model.sensor("torso_subtreelinvel").adr[0])
@@ -79,6 +103,8 @@ class _SourceEnv:
         # Historical reset uses the second child stream for native reset attempts.
         streams = [np.random.default_rng(np.random.SeedSequence(int(s)).spawn(2)[1]) for s in seeds]
         trials = np.stack([rng.integers(0, 2**32, size=64, dtype=np.uint32) for rng in streams])
+        if self.bounds is None:
+            return self._sample(trials)
         state, accepted = self._sample(trials, *self.bounds)
         if not np.asarray(accepted).all():
             raise RuntimeError("source reset exhausted 64 native attempts")

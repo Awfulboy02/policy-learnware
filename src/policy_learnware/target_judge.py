@@ -1,4 +1,4 @@
-"""Independent paired target rollouts for the three continuous-control catalogs."""
+"""Independent paired target rollouts for continuous-control catalogs."""
 import argparse
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -6,6 +6,7 @@ from tempfile import TemporaryDirectory
 import numpy as np
 
 from .data import read_json, write_json
+from .expansion_env import source_feature
 from .policies import load_policy
 
 
@@ -26,6 +27,15 @@ def request_panel(catalog, manifest, request):
                 resets=resets, policy_seeds=policy_seeds)
 
 
+def _reset_measure(task, env, component):
+    if (task, component.get("reset_feature")) in (
+        ("ReacherEasy", "target_x_world_m"), ("FingerTurnHard", "target_z_minus_hinge_z_m")
+    ):
+        return source_feature(task, env)
+    index = component["observation_index"]
+    return lambda state: state.obs[index]
+
+
 class PairedEnvironment:
     """Resolve archived scalar resets once, then step the eight initial states together."""
 
@@ -43,24 +53,21 @@ class PairedEnvironment:
         if protocol["kind"] != "observation_rejection":
             raise ValueError(f"unsupported target reset: {protocol['kind']}")
         components = protocol["components"]
-        target_index = (int(env.mj_model.body("target").mocapid[0])
-                        if panel["task"] == "ReacherEasy" else None)
+        measures = [_reset_measure(panel["task"], env, component) for component in components]
         states, actual_seeds = [], []
         for requested in panel["resets"]:
             # The archived sampler chooses the mixture component once, before rejection.
             choose_rng, reset_rng = [np.random.default_rng(child)
                                      for child in np.random.SeedSequence(requested).spawn(2)]
-            component = components[choose_rng.choice(len(components), p=protocol["weights"])]
+            source = choose_rng.choice(len(components), p=protocol["weights"])
+            component = components[source]
             for _ in range(protocol["max_attempts"]):
                 actual = int(reset_rng.integers(0, 2**32, dtype=np.uint32))
                 state = reset(jax.random.PRNGKey(actual))
                 obs = np.asarray(state.obs)
                 if not np.isfinite(obs).all():
                     raise ValueError("nonfinite target reset")
-                if component.get("reset_feature") == "target_x_world_m":
-                    value = float(state.data.mocap_pos[target_index, 0])
-                else:
-                    value = obs[component["observation_index"]]
+                value = float(measures[source](state))
                 if component["lower"] <= value < component["upper"]:
                     states.append(state)
                     actual_seeds.append(actual)

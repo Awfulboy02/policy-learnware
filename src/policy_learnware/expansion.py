@@ -19,7 +19,7 @@ FLOORS = {
     "ReacherEasy": (869.1750000000001, 858.2062500000001),
 }
 
-PILOT_TASKS = ("FingerTurnHard", "CartpoleSwingup")
+PILOT_TASKS = ("FingerTurnHard", "CartpoleSwingup", "FishSwim", "FingerSpin", "ReacherHard", "HopperHop")
 TRAINING_TASKS = (*FLOORS, *PILOT_TASKS)
 
 

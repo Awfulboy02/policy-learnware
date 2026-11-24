@@ -1,4 +1,4 @@
-"""Publish accepted source policies and build the three production RKME catalogs."""
+"""Publish accepted source policies and build production RKME catalogs."""
 import argparse
 from collections import Counter
 from pathlib import Path
@@ -16,7 +16,8 @@ from .rkme import Specification, specify
 
 HORIZON = 1000
 # These are the established AM10 interfaces: observation plus action dimensions.
-FEATURE_DIMS = {"WalkerWalk": 30, "CheetahRun": 23, "ReacherEasy": 8}
+FEATURE_DIMS = {"WalkerWalk": 30, "CheetahRun": 23, "ReacherEasy": 8, "FingerTurnHard": 14}
+PRODUCTION_FLOORS = {**FLOORS, "FingerTurnHard": (876.96, 876.96)}
 SIZE, ITERATIONS = 32, 10
 
 
@@ -63,7 +64,7 @@ def publish(run_dir, pool_dir):
             raise ValueError(f"{ident}: independent training ID already belongs to another run")
         return marker
 
-    floor = FLOORS[task][int(source[-1])]
+    floor = PRODUCTION_FLOORS[task][int(source[-1])]
     audit = row["qualification"]
     for item in row["slices"]:
         check_panel(item, 1, 4)
@@ -159,7 +160,7 @@ def main():
     parser.add_argument("command", choices=["publish", "preview", "finalize"])
     parser.add_argument("--pool-dir", type=Path, required=True)
     parser.add_argument("--run-dir", type=Path)
-    parser.add_argument("--task", choices=sorted(FLOORS))
+    parser.add_argument("--task", choices=sorted(FEATURE_DIMS))
     args = parser.parse_args()
     root = args.pool_dir.resolve()
     if args.command == "publish":
@@ -171,7 +172,8 @@ def main():
             parser.error("preview requires --task")
         print(catalog(root, args.task, preview=True), flush=True)
     else:
-        tasks = [catalog(root, task, preview=False) for task in sorted(FLOORS)]
+        task_names = [args.task] if args.task else sorted(("WalkerWalk", "CheetahRun", "ReacherEasy"))
+        tasks = [catalog(root, task, preview=False) for task in task_names]
         write_json(root / "acceptance.json", {"accepted": sum(t["accepted"] for t in tasks), "tasks": tasks})
         print(root / "acceptance.json", flush=True)
 

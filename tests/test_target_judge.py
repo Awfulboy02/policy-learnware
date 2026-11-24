@@ -2,16 +2,28 @@ from argparse import Namespace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import numpy as np
 
 from policy_learnware.data import read_json, write_json
 from policy_learnware.evaluation import score
-from policy_learnware.target_judge import index, request_panel, run
+from policy_learnware.target_judge import _reset_measure, index, request_panel, run
 
 
 class PairedJudgeTest(unittest.TestCase):
+    def test_finger_component_uses_target_height_relative_to_hinge(self):
+        env = Mock()
+        env.mj_model.body.return_value.mocapid = [1]
+        env.mj_model.joint.return_value.id = 2
+        measure = _reset_measure("FingerTurnHard", env, {"reset_feature": "target_z_minus_hinge_z_m"})
+        state = Namespace(data=Namespace(mocap_pos=np.zeros((2, 3)), xanchor=np.zeros((3, 3))))
+        state.data.xanchor[2, 2] = .5
+        state.data.mocap_pos[1, 2] = .25
+        self.assertEqual(measure(state), -.25)
+        state.data.mocap_pos[1, 2] = .75
+        self.assertEqual(measure(state), .25)
+
     def test_shards_and_resume_preserve_paired_truth(self):
         with TemporaryDirectory() as temp:
             root = Path(temp)
