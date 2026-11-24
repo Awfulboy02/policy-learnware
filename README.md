@@ -1,6 +1,32 @@
-# Policy Learnware v0.1
+# Policy Learnware v0.2
 
 用上传策略在来源任务上的执行轨迹建立 RKME。复用者在本地把有限的目标专家轨迹压缩为需求规约，平台用核距离召回冻结策略，然后复用者用同一批日志执行 FQE 或 AM，通过估计的目标任务回报选出一个策略。代码在一台机器上模拟各方的数据流。独立的评分命令读取留出的真实闭环回报。
+
+## v0.2 两个基准入口
+
+**DOPE HalfCheetah。** 在评估环境安装 `pip install -e '.[dope]'`。准备脚本从 DOPE 的 33 策略 ONNX 资产目录索引取出 HalfCheetah 的 11 个冻结随机 SAC，用同一批完整的 D4RL `medium-replay-v2` 回合做一次全池请求。运行时指定本地文件路径。
+
+```sh
+python scripts/dope_halfcheetah.py --catalog-jsonl "$CATALOG" --dataset "$HDF5" --out "$OUT" --budget 4 --seed 0
+for method in am fqe; do
+  policy-learnware rank --catalog "$OUT/catalog.json" --requests "$OUT/requests.json" \
+    --request medium-replay --retrieval all --method "$method" --steps 4000 --device cpu --out "$OUT/$method.json"
+done
+```
+
+选策仅用日志和冻结动作接口。评分使用相同策略执行分布、1,000 步上限和折扣 0.995 的独立回报。DOPE 作者绘图程序的 `d4rl_gt.pkl` 提供论文参照值，候选清单的 `return_mean` 使用另一数值尺度。运行时按候选和口径单独对应。[DOPE 论文绘图程序](https://github.com/google-research/deep_ope/blob/master/plots.ipynb)
+
+独立裁判在另一个环境执行，使用 Gym 0.17.3、MuJoCo 2.1.0、mujoco-py 2.1.2.14、h5py 和 ONNX Runtime。它先还原日志中的 256 个物理状态以核对后继观测和奖励，再对 11 个候选使用相同的 16 个评测初态、各自独立的策略噪声。每局奖励序列与折扣和分别保存。
+
+```sh
+python scripts/dope_judge.py --catalog "$CATALOG" --dataset "$HDF5" --out "$OUT/judge"
+```
+
+**ALE SpaceInvaders。** 安装 `pip install -e '.[ale]'`，下载 CleanRL 的 `dqn_atari.cleanrl_model`，再用同一权重执行两种模式。每个模式记录整局原始奖励、离散动作和逐步图像。脚本从保存的图像重建帧栈，逐动作复核，并写出两份使用共同视觉特征和六维 one-hot 动作的 RKME。[公开 DQN 权重](https://huggingface.co/cleanrl/SpaceInvadersNoFrameskip-v4-dqn_atari-seed1)
+
+```sh
+python scripts/ale_spaceinvaders.py --checkpoint "$DQN" --out "$OUT/ale" --seed 17
+```
 
 ## v0.1 扩量资产与权限面板
 

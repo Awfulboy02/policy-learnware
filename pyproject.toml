@@ -4,13 +4,15 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "policy-learnware"
-version = "0.1.0"
+version = "0.2.0"
 description = "Offline retrieval and evaluation of frozen reinforcement learning policies"
 requires-python = ">=3.10"
 dependencies = ["numpy>=1.23", "torch>=1.12"]
 
 [project.optional-dependencies]
 am10 = ["jax>=0.4.26"]
+dope = ["onnxruntime", "h5py"]
+ale = ["ale-py==0.11.2", "gymnasium==1.1.1", "opencv-python-headless==4.10.0.84", "torch>=2.0"]
 
 [project.scripts]
 policy-learnware = "policy_learnware.cli:main"
