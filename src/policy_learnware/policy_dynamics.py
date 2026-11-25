@@ -116,11 +116,8 @@ def pack_episodes(episodes, model):
     return table, offsets, lengths
 
 
-def fit_model(model, groups, *, steps, seed, device):
+def fit_model(model, episodes, *, steps, seed, device):
     """Match training windows between variants; never mix episodes within a window."""
-    if model.encoder is not None and sum(bool(eps) for eps in groups.values()) < 2:
-        raise ValueError("PCM training needs trajectories from at least two behavior policies")
-    episodes = [episode for group in groups.values() for episode in group]
     model.to(device).train()
     table, offsets, lengths = pack_episodes(episodes, model)
     opt = torch.optim.Adam(model.parameters(), lr=1e-3)

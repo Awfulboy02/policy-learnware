@@ -82,8 +82,7 @@ def make_model(method, state_dim, action_dim, *, span=1):
     return AnyStep(method, state_dim, action_dim, span)
 
 
-def fit_model(model, groups, *, steps, seed, device):
-    episodes = [ep for group in groups.values() for ep in group]
+def fit_model(model, episodes, *, steps, seed, device):
     model.to(device).train()
     table, offsets, lengths = pack_episodes(episodes, model)
     if model.span > max(lengths):

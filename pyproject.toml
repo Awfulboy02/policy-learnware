@@ -11,7 +11,7 @@ dependencies = ["numpy>=1.23", "torch>=1.12"]
 
 [project.optional-dependencies]
 am10 = ["jax>=0.4.26"]
-dope = ["onnxruntime", "h5py"]
+dope = ["onnxruntime", "onnx", "h5py"]
 ale = ["ale-py==0.11.2", "gymnasium==1.1.1", "opencv-python-headless==4.10.0.84", "torch>=2.0"]
 
 [project.scripts]

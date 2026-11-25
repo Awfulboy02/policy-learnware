@@ -132,7 +132,8 @@ def rank(catalog_path, requests_path, request, *, k, method, retrieval="rkme",
     if method not in ("rkme", "is", "wis", "pdis", "wpdis") and steps < 1:
         raise ValueError("OPE requires positive optimization steps")
 
-    if method in SCORES and (empirical or catalog.get("size") is None or
+    return_only = method == "model-return" and retrieval == "all"
+    if method in SCORES and (empirical or (catalog.get("size") is None and not return_only) or
                              gamma != cfg["gamma"] or visible != h or catalog.get("source_prefix", h) != h):
         raise ValueError("source AM ablations require full-horizon reduced specifications at the catalog discount")
     start = perf_counter()
@@ -269,8 +270,10 @@ def rank(catalog_path, requests_path, request, *, k, method, retrieval="rkme",
                    "seed": seed, "horizon": h, "gamma": gamma,
                    "steps": None if m in ("rkme", "is", "wis", "pdis", "wpdis") else steps,
                    "device": device, "seconds": seconds}
+        if "dope_protocol" in cfg:
+            runs[m]["dope_protocol"] = cfg["dope_protocol"]
         if m in SCORES or replay_ranking is not None:
-            runs[m]["spec_size"] = catalog["size"]
+            runs[m]["spec_size"] = catalog.get("size")
         if episode_seed is not None:
             runs[m]["episode_seed"] = episode_seed
         if replay_ranking is not None:

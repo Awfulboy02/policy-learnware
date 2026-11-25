@@ -4,23 +4,35 @@
 
 ## v0.2 两个基准入口
 
-**DOPE HalfCheetah。** 在评估环境安装 `pip install -e '.[dope]'`。准备脚本从 DOPE 的 33 策略 ONNX 资产目录索引取出 HalfCheetah 的 11 个冻结随机 SAC，用同一批完整的 D4RL `medium-replay-v2` 回合做一次全池请求。运行时指定本地文件路径。
+**DOPE 辅助基准。** HalfCheetah、Hopper、Walker2d 各用 D4RL 的 `medium-replay-v2` 和 `medium-expert-v2`。安装 `pip install -e '.[dope]'`。共享盘已备好六份 HDF5、冻结候选索引和九份多局裁判标签。以下示例用 Hopper 的 ADM-v2 动作协议。将 `TASK`、`SPLIT` 和 `PROTOCOL` 替换即可准备其他配置。目录按配置和动作协议分开。
 
-```sh
-python scripts/dope_halfcheetah.py --catalog-jsonl "$CATALOG" --dataset "$HDF5" --out "$OUT" --budget 4 --seed 0
-for method in am fqe; do
-  policy-learnware rank --catalog "$OUT/catalog.json" --requests "$OUT/requests.json" \
-    --request medium-replay --retrieval all --method "$method" --steps 4000 --device cpu --out "$OUT/$method.json"
-done
+```bash
+BENCH=/share/songyf/policy-learnware-runs/dope-six-v02-20261125
+TASK=hopper
+SPLIT=medium-replay
+PROTOCOL=adm-v2
+OUT="runs/dope/$TASK/$SPLIT/$PROTOCOL"
+HDF5="$BENCH/logs/${TASK}_${SPLIT//-/_}-v2.hdf5"
+python scripts/dope_benchmark.py prepare --catalog-jsonl "$BENCH/catalog.jsonl" --dataset "$HDF5" \
+  --task "$TASK" --split "$SPLIT" --protocol "$PROTOCOL" --budget 10 --out "$OUT"
+python scripts/dope_fit.py --bundle "$OUT" --backbone adm-v2 --span 4 --out "$OUT/model.pt"
+policy-learnware rank --catalog "$OUT/catalog.json" --requests "$OUT/requests.json" --request "$SPLIT" \
+  --retrieval all --method model-return --dynamics "$OUT/model.pt" --out "$OUT/rank.json"
 ```
 
-选策仅用日志和冻结动作接口。评分使用相同策略执行分布、1,000 步上限和折扣 0.995 的独立回报。DOPE 作者绘图程序的 `d4rl_gt.pkl` 提供论文参照值，候选清单的 `return_mean` 使用另一数值尺度。运行时按候选和口径单独对应。[DOPE 论文绘图程序](https://github.com/google-research/deep_ope/blob/master/plots.ipynb)
+`dope_fit.py` 使用公开混合行为日志训练，按终止、超时与文件尾切段，自动留出请求的完整回合。短 replay 片段的真实转移也参与训练。可用 `--episodes`、`--steps` 控制小样预算。训练无需给轨迹伪造候选 ID。可换用 `pcm --span 1` 或 `adm --span 4`，对应重建 PCM 或 ADM 动作协议的输入目录。四局本地 AM/FQE 对照沿用 `--method am|fqe` 与各自的请求预算。旧 HalfCheetah 命令 `scripts/dope_halfcheetah.py` 仍可用。
 
-独立裁判在另一个环境执行，使用 Gym 0.17.3、MuJoCo 2.1.0、mujoco-py 2.1.2.14、h5py 和 ONNX Runtime。它先还原日志中的 256 个物理状态以核对后继观测和奖励，再对 11 个候选使用相同的 16 个评测初态、各自独立的策略噪声。每局奖励序列与折扣和分别保存。
+- `google` 运行标准正态噪声的 SAC。 `pcm` 按作者代码使用固定全 1 噪声和未截断的 log 标准差。 `adm-v2` 取均值动作，同时供一代 ADM 对照使用。前两份名单每环境 11 条，ADM-v2 的 Walker2d 名单为 10 条。
+- 本项目骨干用留出日志的初态代替在线重置。ADM/ADM-v2 在对应协议下先用每局头 `min(span, 5) - 1` 个真实动作及观测预热，再从后继观测开始计 1,000 步折扣回报，前缀奖励不参与。裁判从真实环境重置，按实际终止或时限结算。训练结构、初态抽样及终止模型等实现差异须在论文复现时注明。
+
+已归档的标签在 `$BENCH/judges/$TASK/$PROTOCOL`。Google 每候选 16 个 reset，PCM 与 ADM 系列各 10 个。同任务、同动作协议的两种日志可以共享这组标签。计分也接受外部模型的 JSON，字段为 `task`、`horizon`、`gamma`、`dope_protocol` 和按完整候选 ID 索引的 `estimates`。输出原始及归一化 MAE、regret@1、Pearson 和 Spearman。两份作者代码用于主图的相关系数按 Pearson 计算。
 
 ```sh
-python scripts/dope_judge.py --catalog "$CATALOG" --dataset "$HDF5" --out "$OUT/judge"
+python scripts/dope_benchmark.py score --ranking "$OUT/rank.json" \
+  --judge "$BENCH/judges/$TASK/$PROTOCOL" --out "$OUT/score.json"
 ```
+
+需要独立重建标签时，在旧 Gym 0.17.3、MuJoCo 2.1、mujoco-py 2.1.2.14 的裁判环境运行 `scripts/dope_judge.py --catalog "$BENCH/catalog.jsonl" --dataset "$HDF5" --task "$TASK" --protocol "$PROTOCOL" --out "$OUT/judge"`。程序保存回报、每局长度、原始奖励与物理重放诊断。Hopper 和 Walker2d 遇到截断的日志速度时，从同局最近的未截断状态恢复物理速度，再核对当前转移。资产验收见 `$BENCH/six-panel-validation.json`，多局标签来源与复核见 `$BENCH/label-inventory.json`。正式复现可在同一候选名单与裁判上分别计分作者实现和本项目骨干。[PCM 作者实现](https://github.com/xionghuichen/policy-conditioned-model) · [ADM-v2 作者实现](https://github.com/LAMDA-RL/adm2) · [Google DOPE 标签与绘图](https://github.com/google-research/deep_ope/blob/master/plots.ipynb)
 
 **ALE SpaceInvaders。** 安装 `pip install -e '.[ale]'`，下载 CleanRL 的 `dqn_atari.cleanrl_model`，再用同一权重执行两种模式。每个模式记录整局原始奖励、离散动作和逐步图像。脚本从保存的图像重建帧栈，逐动作复核，并写出两份使用共同视觉特征和六维 one-hot 动作的 RKME。[公开 DQN 权重](https://huggingface.co/cleanrl/SpaceInvadersNoFrameskip-v4-dqn_atari-seed1)
 

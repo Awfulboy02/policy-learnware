@@ -14,11 +14,15 @@ from .rkme import Specification, _inner, _kernel
 
 @torch.inference_mode()
 def _returns(model, policy, states, remaining, gamma, seed, first_actions=None,
-             diagnostics=None, reward_bounds=None):
+             diagnostics=None, reward_bounds=None, history=()):
     device = next(model.parameters(), torch.empty(0)).device
     state = torch.as_tensor(states, dtype=torch.float32, device=device)
     limit = torch.as_tensor(remaining, device=device)
     memory = model.reset(state)
+    for observations, actions in history:
+        previous = torch.as_tensor(observations, dtype=state.dtype, device=device)
+        action = torch.as_tensor(actions, dtype=state.dtype, device=device)
+        _, _, _, memory = model.step(previous, action, memory)
     weight = torch.ones(len(state), device=device)
     total = torch.zeros_like(weight, dtype=torch.float64)
     rng = np.random.default_rng(seed)
@@ -52,11 +56,16 @@ def _returns(model, policy, states, remaining, gamma, seed, first_actions=None,
 
 
 def rollout_return(model, policy, episodes, horizon, gamma=1., *, seed=0,
-                   diagnostics=None, reward_bounds=None):
-    """Higher is better. Only the logged initial observations enter the rollout."""
-    states = np.stack([ep.obs[0] for ep in episodes])
+                   diagnostics=None, reward_bounds=None, prefix_steps=0):
+    """Roll out the candidate; optional logged prefix initializes memory and earns no return."""
+    if any(len(ep.rewards) <= prefix_steps for ep in episodes):
+        raise ValueError("request episode ends before the model rollout can start")
+    states = np.stack([ep.obs[0] if prefix_steps == 0 else ep.next_obs[prefix_steps-1] for ep in episodes])
+    history = ((np.stack([ep.obs[t] for ep in episodes]), np.stack([ep.actions[t] for ep in episodes]))
+               for t in range(prefix_steps))
     return float(_returns(model, policy, states, np.full(len(states), horizon),
-                          gamma, seed, diagnostics=diagnostics, reward_bounds=reward_bounds).mean())
+                          gamma, seed, diagnostics=diagnostics, reward_bounds=reward_bounds,
+                          history=history).mean())
 
 
 def _advantages(model, policy, episodes, indices, times, horizon, gamma, seed):

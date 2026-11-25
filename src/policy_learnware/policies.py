@@ -57,7 +57,7 @@ class BoundedLaplace:
 def load_policy(spec, seed=0):
     if spec["kind"] == "dope_onnx":
         from .dope import DopePolicy
-        return DopePolicy(spec["path"], seed)
+        return DopePolicy(spec["path"], seed, spec.get("action_mode", "google"))
     if spec["kind"] == "bounded_laplace":
         return BoundedLaplace(load_policy(spec["base"], seed), spec["scale"], seed)
     if spec["kind"] == "ring":

@@ -41,25 +41,33 @@ def _source_groups(source_path, catalog):
 
 
 def train_dynamics(source_path, catalog_path, out, method, *, span=1, steps=4000, seed=0, device="cpu"):
-    import torch
     started = perf_counter()
     catalog = read_json(catalog_path)
     groups = _source_groups(source_path, catalog)
-    if steps < 1 or span < 1 or span > catalog["settings"]["horizon"]:
+    if method == "pcm" and sum(bool(eps) for eps in groups.values()) < 2:
+        raise ValueError("PCM training needs trajectories from at least two behavior policies")
+    episodes = [ep for group in groups.values() for ep in group]
+    return fit_dynamics(episodes, catalog["settings"], out, method, span=span, steps=steps,
+                        seed=seed, device=device, provenance={"behaviors": len(groups)}, started=started)
+
+
+def fit_dynamics(episodes, settings, out, method, *, span, steps, seed, device, provenance, started):
+    """Fit on ordered episodes from an authorized source pool or a public mixed-behavior log."""
+    import torch
+    if steps < 1 or span < 1 or span > settings["horizon"]:
         raise ValueError("training requires positive steps and a span within the horizon")
     if method in ("pam", "pcm") and span != 1:
         raise ValueError("PAM and PCM are one-step models")
-    first = next(iter(groups.values()))[0]
+    first = episodes[0]
     config = dict(method=method, state_dim=first.obs.shape[1], action_dim=first.actions.shape[1], span=span)
     module = _implementation(method)
     with torch.random.fork_rng(devices=[]):
         torch.default_generator.manual_seed(seed)
         model = module.make_model(**config)
-    module.fit_model(model, groups, steps=steps, seed=seed, device=device)
-    metadata = dict(config=config, settings=catalog["settings"], seed=seed, steps=steps,
-                    behaviors=len(groups), episodes=sum(map(len, groups.values())),
-                    transitions=sum(len(ep.rewards) for group in groups.values() for ep in group),
-                    fit_seconds=perf_counter() - started)
+    module.fit_model(model, episodes, steps=steps, seed=seed, device=device)
+    metadata = dict(config=config, settings=settings, seed=seed, steps=steps, episodes=len(episodes),
+                    transitions=sum(len(ep.rewards) for ep in episodes),
+                    fit_seconds=perf_counter() - started, **provenance)
     out = Path(out)
     out.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=out.parent) as tmp:
@@ -160,7 +168,11 @@ class SourceScorer:
                 val = paired_gap(self.model, policy, self.episodes, self.horizon, self.gamma,
                                  probes_per_episode=self.probes, seed=self.seed)
             else:
+                prefix = 0
+                if self.catalog["settings"].get("dope_protocol") == "adm-v2" and self.config["method"] in ("adm", "adm-v2"):
+                    prefix = min(self.config["span"], 5) - 1
+                    diag["logged_prefix_steps"] = prefix
                 val = rollout_return(self.model, policy, self.episodes, self.horizon, self.gamma,
-                                     seed=self.seed, diagnostics=diag, reward_bounds=self.bounds)
+                                     seed=self.seed, diagnostics=diag, reward_bounds=self.bounds, prefix_steps=prefix)
         return dict(status="ok", value=float(val), **diag) if np.isfinite(val) else dict(
             status="unavailable", value=None, reason="nonfinite estimate", **diag)
