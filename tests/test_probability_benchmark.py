@@ -15,9 +15,10 @@ class BoundedExecutionTest(unittest.TestCase):
         law = BoundedLaplace(lambda x: np.asarray(x), .3, seed=4)
         grid = np.linspace(-1, 1, 4001)[:, None]
         # One-sided truncation at the edge changes the normalizing constant substantially.
+        trapezoid = np.trapezoid if hasattr(np, "trapezoid") else np.trapz
         for loc in (-1., .15, 1.):
             density = np.exp(law.log_prob(np.full_like(grid, loc), grid))
-            self.assertAlmostEqual(np.trapz(density, grid[:, 0]), 1., places=5)
+            self.assertAlmostEqual(trapezoid(density, grid[:, 0]), 1., places=5)
         obs = np.array([[-1., .1], [.5, 1.]])
         seeds = [5, 91]
         streams = [np.random.default_rng(s) for s in seeds]

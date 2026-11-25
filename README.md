@@ -168,3 +168,27 @@ python -m policy_learnware.expansion_report runs/cheetah-s0-sac-r23 \
 每个排名进程仅接收来源 catalog 和用户请求索引。Raw RKME、两种 Top-k 召回配合 FQE/AM（k=1/2/4/8）、全池 FQE/AM 共 19 个配置独立计时，方法顺序按请求固定随机化。随机短名单按同一排列截取。k=200 对应直接全池估值，两种召回在这一点覆盖相同候选。计时分别记录请求调用与整个新进程的墙钟，包含本地共享盘读写，文件系统缓存沿用操作系统设置。裁判与计时使用独立设备。
 
 从运行目录执行 `python3 code/scripts/dev4_pilot.py --root . status` 查看两类任务和失败日志路径。排名和目标面板全部完成后，`finalize` 自动产出逐请求 `scores/`、按任务与配置汇总的 `summary.json` 和最终状态 `final.json`。
+
+## v0.2 双侧离线 AM 消融
+
+在一个任务的已验收池内混合各行为策略的来源轨迹。上传侧命令只读 `source.json` 中各候选的 `episodes`，每条序列保留回合边界。用户端只需入围的冻结策略、合成 RKME、所选方法的模型或投影，以及本地请求日志。独立裁判最后才读取留出回报。以下命令从一个任务的目录运行，`REQUEST` 为该任务已有请求 ID。
+
+```sh
+policy-learnware rank --catalog catalog.json --requests requests.json --request "$REQUEST" \
+  --budget 4 --k 4 --method rkme --out top4.json
+policy-learnware fit-dynamics --source source.json --catalog catalog.json \
+  --backbone pam --out pam.pt
+policy-learnware fit-projections --source source.json --catalog catalog.json \
+  --dynamics pam.pt --out pam-projections
+policy-learnware rank --catalog catalog.json --requests requests.json --request "$REQUEST" \
+  --budget 4 --k 4 --replay-ranking top4.json --method model-return --dynamics pam.pt --out return.json
+policy-learnware rank --catalog catalog.json --requests requests.json --request "$REQUEST" \
+  --budget 4 --k 4 --replay-ranking top4.json --method paired-gap --dynamics pam.pt --out paired.json
+policy-learnware rank --catalog catalog.json --requests requests.json --request "$REQUEST" \
+  --budget 4 --k 4 --replay-ranking top4.json --method projected-gap --projections pam-projections --out projected.json
+policy-learnware score --ranking projected.json --truth truth.json --out scored.json
+```
+
+- **模型对照。** 对同一批来源数据运行 `--backbone pam|pcm|adm|adm-v2`。PAM、PCM 都按一步状态增量和奖励训练；PCM 从过去的状态–动作对编码上下文，并用动作重建作辅助监督。ADM 用 `--span 1` 与多步跨度对照，ADM‑v2 用相同跨度。在连续控制中采用条件均值推演、最长可用回溯跨度，候选从用户初态出第一个动作。上传侧总拟合耗时和训练样本数保存在模型文件中，投影拟合耗时在投影目录的 `index.json`。[PCM](https://policy-conditioned-model.github.io/) · [ADM](https://proceedings.iclr.cc/paper_files/paper/2025/hash/b0506debbf49e31d25690fbd1e69cd2f-Abstract-Conference.html) · [ADM-v2](https://proceedings.iclr.cc/paper_files/paper/2026/file/1651a9bfa452a13c9f26f71bfef1f68c-Paper-Conference.pdf)
+- **评分对照。** 整局回报降序；两种优势分均保留“专家减候选”的符号，升序选策。配对优势从相同的日志状态、相同的剩余时域、空模型记忆开始，两条分支分别先执行专家动作或候选动作，随后均由候选接管。每局默认均匀抽 16 个时点并按纳入概率加权，`--probes` 可改。对依赖历史的模型，这种冷启动会引入近似。源侧投影从混合行为日志抽动作探针，在候选合成核基底上拟合函数，仅发布支持点及系数。源侧探针出现非有限标签时在索引记录该候选，复用侧沿用短名单弃选规则。各估计值属于点估计。
+- **误差与耗时。** 同一份 `--replay-ranking` 也适用于原 `am` 和 `fqe`。用 `--episode-seed` 独立重抽用户日志；改支持点数时用 `specify --size` 生成同归一化、同核的新目录，复用原名单和相同日志。整局模型评分记录首次非有限或 DMC 单步奖励越界的步数。回放耗时包含本地请求处理和评分，原召回耗时另列；比较端到端 P50/P95 时直接运行同设置的实时召回。用 `score` 分解召回和重排损失，再用 `summarize` 分别汇总原成功与原失败请求、以及有来源覆盖或需要外推的请求。

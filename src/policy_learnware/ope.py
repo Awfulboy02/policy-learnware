@@ -131,14 +131,16 @@ class ApproximateModel:
     has_terminal: bool
 
     @torch.no_grad()
-    def value(self, policy, initial_states, horizon, gamma, *, seed=0):
+    def value(self, policy, initial_states, horizon, gamma, *, seed=0, diagnostics=None, reward_bounds=None):
         """Roll out mean learned dynamics, weighting future rewards by survival."""
         state = torch.as_tensor(initial_states, dtype=self.center.dtype, device=self.center.device)
         rng = np.random.default_rng(seed)
         weight = torch.ones(len(state), device=state.device)
         total = torch.zeros_like(weight)
         size = state.shape[1]
-        for _ in range(horizon):
+        if diagnostics is not None:
+            first = torch.full((2,), horizon + 1, device=state.device)
+        for t in range(horizon):
             x = torch.cat((state, _actions(policy, state, rng)), dim=1)
             pred = self.net((x - self.center) / self.scale)
             output = pred[:, :size + 1] * self.output_scale + self.output_center
@@ -147,6 +149,18 @@ class ApproximateModel:
             if self.has_terminal:
                 weight *= torch.sigmoid(-pred[:, -1])
             state = state + output[:, :size]
+            if diagnostics is not None:
+                reward = output[:, size]
+                bad = ~(torch.isfinite(reward) & torch.isfinite(state).all(-1) & torch.isfinite(total))
+                oob = torch.zeros_like(bad)
+                if reward_bounds is not None:
+                    lo, hi = reward_bounds
+                    oob = torch.isfinite(reward) & ((reward < lo) | (reward > hi))
+                flags = torch.stack((bad.any(), oob.any()))
+                first = torch.where(flags & (first > t + 1), t + 1, first)
+        if diagnostics is not None:
+            for key, step in zip(("first_nonfinite_step", "first_reward_oob_step"), first.tolist()):
+                diagnostics[key] = step if step <= horizon else None
         return total.mean().item()
 
 

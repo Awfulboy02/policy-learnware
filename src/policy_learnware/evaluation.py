@@ -37,7 +37,12 @@ def score_returns(run, rows):
     recalled = max(values[name] for name in run["shortlist"])
     chosen = values.get(run["selected"])
     estimates = run.get("estimates", {})
-    errors = [abs(value - values[name]) for name, value in estimates.items() if value is not None and np.isfinite(value)]
+    finite = {name: value for name, value in estimates.items() if value is not None and np.isfinite(value)}
+    if run.get("estimate_kind") == "expert_minus_candidate":
+        errors = ([abs(value - (values["__expert__"] - values[name])) for name, value in finite.items()]
+                  if "__expert__" in values else [])
+    else:
+        errors = [abs(value - values[name]) for name, value in finite.items()]
     setting = {"task": run.get("task"), "split": run.get("split"), "method": run["method"],
                "retrieval": run.get("retrieval"), "horizon": h, "gamma": gamma,
                "pool_size": len(run["pool"]), "k": len(run["shortlist"]),
@@ -46,13 +51,16 @@ def score_returns(run, rows):
                "source_budget": run.get("source_budget"), "device": run.get("device"),
                "steps": run.get("steps"), "query_kind": run.get("query_kind"),
                "on_invalid": run.get("on_invalid"), "folds": run.get("folds")}
+    for key in ("backbone", "span", "estimate_kind", "shortlist_replayed", "probes_per_episode", "spec_size"):
+        if key in run:
+            setting[key] = run[key]
     if "dice_holdout" in run:
         setting["dice_holdout"] = run["dice_holdout"]
     if "shared_timing_methods" in run:
         setting["shared_timing_methods"] = "+".join(run["shared_timing_methods"])
     return {"request": run["request"], "method": run["method"], "selected": run["selected"],
             "setting": setting, "status": run.get("status", "ok"),
-            "n_estimates": len(estimates), "n_finite": len(errors),
+            "n_estimates": len(estimates), "n_finite": len(finite),
             "finite_mae": float(np.mean(errors)) if errors else None,
             "chosen_return": chosen, "request_seconds": run.get("seconds", {}).get("request_call", run.get("seconds", {}).get("total")),
             "recall_loss": best - recalled, "rerank_loss": None if chosen is None else recalled - chosen,
