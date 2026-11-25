@@ -89,7 +89,8 @@ def rank(catalog_path, requests_path, request, *, k, method, retrieval="rkme",
          budget=None, steps=4000, seed=0, device="cpu", empirical=False,
          user_prefix=None, pool_size=None, pool_seed=0, on_invalid="abstain",
          nested_random=False, progress=None, folds=2, gamma=None, dice_holdout=0,
-         replay_ranking=None, dynamics=None, projections=None, probes=16, episode_seed=None):
+         replay_ranking=None, dynamics=None, projections=None, probes=16, episode_seed=None,
+         fqe_dir=None, retrieval_seed=None):
     call_start = perf_counter()
     catalog = read_json(catalog_path)
     cfg = catalog["settings"]
@@ -141,11 +142,12 @@ def rank(catalog_path, requests_path, request, *, k, method, retrieval="rkme",
     loaded = perf_counter()
     distances = {}
     query = None
+    recall_seed = seed if retrieval_seed is None else retrieval_seed
     if (retrieval == "rkme" and replay_ranking is None) or method == "projected-gap":
         query = specify(episodes, np.asarray(cfg["mean"]), np.asarray(cfg["scale"]),
                         horizon=visible, gamma=gamma, bandwidth=cfg["bandwidth"],
                         size=None if empirical else catalog["size"],
-                        iterations=catalog["iterations"], seed=seed)
+                        iterations=catalog["iterations"], seed=recall_seed)
     if ref is not None:
         if (ref["request"], ref["pool"], ref["task"], ref["horizon"], ref["gamma"]) != (
                 request, pool, cfg.get("task"), h, gamma):
@@ -166,7 +168,7 @@ def rank(catalog_path, requests_path, request, *, k, method, retrieval="rkme",
     elif retrieval == "random":
         if nested_random:
             # Pair different k and estimators on one permutation per request.
-            draw = np.random.default_rng([seed, *request.encode("utf-8")])
+            draw = np.random.default_rng([recall_seed, *request.encode("utf-8")])
             shortlist = draw.permutation(pool)[:k].tolist()
         else:
             shortlist = rng.choice(pool, size=k, replace=False).tolist()
@@ -235,6 +237,12 @@ def rank(catalog_path, requests_path, request, *, k, method, retrieval="rkme",
                         value = model.value(policy, initial, h, gamma, seed=seed,
                                             diagnostics=diag if replay_ranking is not None else None,
                                             reward_bounds=reward_bounds(cfg.get("task")))
+                    elif fqe_dir is not None and method == "fqe":
+                        from .ope import expected_q, load_fitted_q
+                        critic = load_fitted_q(Path(fqe_dir) / f"{name}.pt", cfg, name, device)
+                        initials = np.stack([e.obs[0] for e in episodes])
+                        value = float(expected_q(critic, initials, np.zeros(len(initials), dtype=int),
+                                                 policy, np.random.default_rng([seed, 2])).mean())
                     else:
                         from .ope import fit_fqe
                         value = fit_fqe(episodes, policy, h, gamma, **options)
@@ -272,6 +280,10 @@ def rank(catalog_path, requests_path, request, *, k, method, retrieval="rkme",
                    "device": device, "seconds": seconds}
         if "dope_protocol" in cfg:
             runs[m]["dope_protocol"] = cfg["dope_protocol"]
+        if fqe_dir is not None and m == "fqe":
+            runs[m].update(fqe_dir=str(fqe_dir), steps=None)
+        if retrieval_seed is not None:
+            runs[m]["retrieval_seed"] = retrieval_seed
         if m in SCORES or replay_ranking is not None:
             runs[m]["spec_size"] = catalog.get("size")
         if episode_seed is not None:

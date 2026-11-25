@@ -93,15 +93,43 @@ def fit_fqe_critic(episodes, policy, horizon, gamma, *, steps=4000, seed=0, devi
         if (step + 1) % 10 == 0:
             target_net.load_state_dict(net.state_dict())
 
-    @torch.no_grad()
-    def predict(states, actions, times):
-        states = torch.as_tensor(states, dtype=obs.dtype, device=device)
-        actions = torch.as_tensor(actions, dtype=obs.dtype, device=device).reshape(len(states), -1)
-        times = torch.as_tensor(times, dtype=torch.long, device=device)
-        inputs = (torch.cat((states, actions), dim=1) - center) / scale
-        return q(net, inputs, times).cpu().numpy()
+    return FittedQ(net.eval(), center, scale, baseline, reward_scale)
 
-    return predict
+
+@dataclass
+class FittedQ:
+    net: nn.Module
+    center: torch.Tensor
+    scale: torch.Tensor
+    baseline: torch.Tensor
+    reward_scale: torch.Tensor
+
+    @torch.no_grad()
+    def __call__(self, states, actions, times):
+        device, dtype = self.center.device, self.center.dtype
+        states = torch.as_tensor(states, dtype=dtype, device=device)
+        actions = torch.as_tensor(actions, dtype=dtype, device=device).reshape(len(states), -1)
+        times = torch.as_tensor(times, dtype=torch.long, device=device)
+        horizon = len(self.baseline) - 1
+        inputs = (torch.cat((states, actions), dim=1) - self.center) / self.scale
+        features = torch.cat((inputs, (times / horizon).unsqueeze(1)), dim=1)
+        values = self.baseline[horizon - times] + self.reward_scale * self.net(features).flatten()
+        return values.cpu().numpy()
+
+    def checkpoint(self):
+        return dict(weights=self.net.state_dict(), center=self.center, scale=self.scale,
+                    baseline=self.baseline, reward_scale=self.reward_scale)
+
+
+def load_fitted_q(path, settings, candidate, device):
+    from inspect import signature
+    options = {"weights_only": True} if "weights_only" in signature(torch.load).parameters else {}
+    ckpt = torch.load(path, map_location=device, **options)
+    if ckpt["settings"] != settings or ckpt["candidate"] != candidate:
+        raise ValueError(f"pretrained FQE disagrees with catalog or policy: {path}")
+    net = _network(len(ckpt["center"]) + 1, 1, 0, device)
+    net.load_state_dict(ckpt["weights"])
+    return FittedQ(net.eval(), ckpt["center"], ckpt["scale"], ckpt["baseline"], ckpt["reward_scale"])
 
 
 def expected_q(predict, states, times, policy, rng, draws=8):

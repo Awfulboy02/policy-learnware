@@ -42,37 +42,45 @@ def score(run, judge_dir):
         default = "google" if field == "dope_protocol" else None
         if run.get(field, default) != meta.get(field, default):
             raise ValueError(f"estimate and judge disagree on {field}")
+    truth = {name: float(np.mean(values)) for name, values in returns.items()}
+    names = list(run.get("shortlist", sorted(truth)))
+    pool = run.get("pool", list(truth))
+    if set(pool) != truth.keys() or not names or len(set(names)) != len(names) or not set(names) <= truth.keys():
+        raise ValueError("shortlist and full-pool reference disagree with the judge")
     estimates = run["estimates"]
-    if estimates.keys() != returns.keys() or run.get("estimate_kind", "return") != "return":
-        raise ValueError("score requires return estimates for exactly the judged candidate set")
-    names = sorted(estimates)
-    true = np.array([np.mean(returns[name]) for name in names])
-    pred = np.array([estimates[name] for name in names], dtype=float)
-    if not len(names) or not np.isfinite(true).all():
-        raise ValueError("empty judge or nonfinite judge returns")
-    finite = np.isfinite(pred)
+    raw = run.get("method") == "rkme"
+    if (not raw and set(estimates) != set(names)) or run.get("estimate_kind", "return") != "return":
+        raise ValueError("score requires return estimates for exactly the ranked candidates")
+    true = np.array([truth[name] for name in names])
+    if not np.isfinite(list(truth.values())).all():
+        raise ValueError("nonfinite judge returns")
+    pred = np.array([estimates[name] for name in names], dtype=float) if not raw else np.array([])
+    best = max(truth.values())
+    span = best - min(truth.values())
+    recalled = float(true.max())
     result = dict(task=meta["task"], split=run.get("split"), horizon=meta["horizon"],
                   gamma=meta["gamma"], dope_protocol=meta.get("dope_protocol", "google"),
                   label_source=str((judge_dir / "returns.json").resolve()),
-                  candidates=len(names), panel_size=meta.get("panel_size", len(names)),
-                  finite_estimates=int(finite.sum()),
-                  selected=None, chosen_return=None, raw_mae=None, normalized_mae=None,
+                  candidates=len(names), panel_size=meta.get("panel_size", len(truth)),
+                  finite_estimates=int(np.isfinite(pred).sum()), status="unavailable",
+                  full_pool_best=best, shortlist_best=recalled, recall_loss=best-recalled,
+                  rerank_loss=None, selected=None, chosen_return=None, raw_mae=None, normalized_mae=None,
                   pearson=None, spearman=None, raw_regret_at_1=None, normalized_regret_at_1=None)
-    if not finite.all():
+    if not np.isfinite(pred).all():
         return result
-    selected = run.get("selected", names[int(np.argmax(pred))])
+    selected = run.get("selected") if "selected" in run else names[int(np.argmax(pred))]
     if selected is None:
         return result
     i = names.index(selected)
-    if pred[i] != pred.max():
+    if not raw and pred[i] != pred.max():
         raise ValueError("selected policy does not maximize the estimated return")
-    mae = float(np.abs(pred - true).mean())
-    gap = float(true.max() - true[i])
-    span = float(np.ptp(true))
-    result.update(selected=selected, chosen_return=float(true[i]), raw_mae=mae,
-                  normalized_mae=mae / span if span else None, pearson=_correlation(true, pred),
-                  spearman=_correlation(_ranks(true), _ranks(pred)), raw_regret_at_1=gap,
-                  normalized_regret_at_1=gap / span if span else None)
+    gap = best - true[i]
+    result.update(status="ok", selected=selected, chosen_return=float(true[i]), raw_regret_at_1=float(gap),
+                  rerank_loss=float(recalled - true[i]), normalized_regret_at_1=float(gap / span) if span else None)
+    if not raw and len(names) == len(truth):
+        mae = float(np.abs(pred - true).mean())
+        result.update(raw_mae=mae, normalized_mae=mae / span if span else None,
+                      pearson=_correlation(true, pred), spearman=_correlation(_ranks(true), _ranks(pred)))
     return result
 
 

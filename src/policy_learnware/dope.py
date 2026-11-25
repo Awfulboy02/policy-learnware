@@ -59,10 +59,13 @@ def prepare_request(dataset, directory, budget, seed, split):
         for idx in chosen:
             segment = slice(starts[idx], stops[idx])
             path = directory / f"episode-{idx}.npz"
+            extra = {}
+            if "infos/action_log_probs" in data:
+                extra["behavior_log_prob"] = np.asarray(data["infos/action_log_probs"][segment]).reshape(-1)
             np.savez_compressed(path, observations=data["observations"][segment],
                                 actions=data["actions"][segment], rewards=data["rewards"][segment],
                                 next_observations=data["next_observations"][segment],
-                                terminated=data["terminals"][segment], truncated=data["timeouts"][segment])
+                                terminated=data["terminals"][segment], truncated=data["timeouts"][segment], **extra)
             paths.append(str(path))
     return {"episodes": paths, "split": f"{split}-v2", "reference_episode_indices": chosen.tolist(),
             "dataset": str(Path(dataset).resolve()), "selection_seed": seed, "complete_episodes": len(complete)}
@@ -91,6 +94,8 @@ class DopePolicy:
         options.intra_op_num_threads = options.inter_op_num_threads = 1
         graph = _pcm_sampler(path) if action_mode == "pcm" else str(path)
         self.actor = ort.InferenceSession(graph, options, providers=["CPUExecutionProvider"])
+        self.sampler_path = Path(path)
+        self.density = None
         self.action_dim = next(node.shape[-1] for node in self.actor.get_inputs() if node.name == "noise")
         self.rng = np.random.default_rng(seed)
 
@@ -108,3 +113,21 @@ class DopePolicy:
 
     def __call__(self, observations):
         return self.sample(observations, self.rng)
+
+    def log_prob(self, observations, actions):
+        """Joint density of the squashed stochastic SAC in environment action coordinates."""
+        if self.action_mode != "google":
+            raise ValueError("deterministic DOPE action has no continuous density")
+        if self.density is None:
+            import onnxruntime as ort
+            options = ort.SessionOptions()
+            options.intra_op_num_threads = options.inter_op_num_threads = 1
+            name = self.sampler_path.name.removesuffix(".sampler.onnx") + ".log_prob.onnx"
+            self.density = ort.InferenceSession(str(self.sampler_path.with_name(name)), options,
+                                                providers=["CPUExecutionProvider"])
+        obs = np.atleast_2d(np.asarray(observations, np.float32))
+        act = np.atleast_2d(np.asarray(actions, np.float32))
+        if not np.isfinite(act).all() or np.any(np.abs(act) > 1):
+            raise ValueError("action outside the Google SAC action domain")
+        result, = self.density.run(["log_probs"], {"observations": obs, "actions": act})
+        return result

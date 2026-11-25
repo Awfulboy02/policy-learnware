@@ -34,6 +34,22 @@ python scripts/dope_benchmark.py score --ranking "$OUT/rank.json" \
 
 需要独立重建标签时，在旧 Gym 0.17.3、MuJoCo 2.1、mujoco-py 2.1.2.14 的裁判环境运行 `scripts/dope_judge.py --catalog "$BENCH/catalog.jsonl" --dataset "$HDF5" --task "$TASK" --protocol "$PROTOCOL" --out "$OUT/judge"`。程序保存回报、每局长度、原始奖励与物理重放诊断。Hopper 和 Walker2d 遇到截断的日志速度时，从同局最近的未截断状态恢复物理速度，再核对当前转移。资产验收见 `$BENCH/six-panel-validation.json`，多局标签来源与复核见 `$BENCH/label-inventory.json`。正式复现可在同一候选名单与裁判上分别计分作者实现和本项目骨干。[PCM 作者实现](https://github.com/xionghuichen/policy-conditioned-model) · [ADM-v2 作者实现](https://github.com/LAMDA-RL/adm2) · [Google DOPE 标签与绘图](https://github.com/google-research/deep_ope/blob/master/plots.ipynb)
 
+**DOPE 的 RKME 配对实验。** 每份日志留出 40 个完整回合组成 10 个互斥的四局请求，剩余公开日志供 FQE 和动力学模型离线训练。每条件三个训练种子、每模型 4,000 次更新。主面板统一采用 ADM-v2 确定性动作协议，比较 FQE、PAM、PCM、ADM（跨度 1 和 4）及 ADM-v2（跨度 4）。每个估计器在同一请求上运行全池、随机 Top-2/4 和 RKME Top-2/4，另记 Raw RKME Top-1。来源端每候选用 16 条独立轨迹生成 32 个支持点。每种方法在首个请求上另验 RKME 取全池时是否选回同一策略。这里的日志来自公开混合行为数据，裁判衡量同一任务默认初态下的回报。
+
+额外权限面板采用 Google 随机 SAC 及对应裁判，只运行全池。IS、WIS、PDIS、WPDIS、DR、WDR 使用日志中的动作密度，DualDICE、BestDICE 使用有限时域版本。逐候选保留估值、覆盖与权重诊断。MRDR 在日志无法给出反事实动作的行为密度时登记为不可估。
+
+在已准备两个协议输入目录的服务器上，`start` 启动脱离终端的工作进程，两机共享同一运行目录。AM 工作进程逐模型查找空卡，其他队列在 CPU 上运行。公开日志训练与逐请求评分分别计时。
+
+```sh
+R=/share/songyf/policy-learnware-runs/dope-ope-rkme-v02-20261125
+B=/share/songyf/policy-learnware-runs/dope-six-v02-20261125
+P=/share/songyf/RL_Learnware/.kmepoa_envs/e01_matrix_py312/bin/python
+export PYTHONPATH="$R/code/src:$B/py312-extra"
+"$P" "$R/code/scripts/dope_campaign.py" --root "$R" --bench "$B" start --am 1 --fqe 1 --rank 3 --extra 2
+"$P" "$R/code/scripts/dope_campaign.py" --root "$R" status --details
+"$P" "$R/code/scripts/dope_campaign.py" --root "$R" summary
+```
+
 **ALE SpaceInvaders。** 安装 `pip install -e '.[ale]'`，下载 CleanRL 的 `dqn_atari.cleanrl_model`，再用同一权重执行两种模式。每个模式记录整局原始奖励、离散动作和逐步图像。脚本从保存的图像重建帧栈，逐动作复核，并写出两份使用共同视觉特征和六维 one-hot 动作的 RKME。[公开 DQN 权重](https://huggingface.co/cleanrl/SpaceInvadersNoFrameskip-v4-dqn_atari-seed1)
 
 ```sh
