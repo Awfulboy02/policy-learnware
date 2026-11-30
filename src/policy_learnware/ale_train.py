@@ -1,4 +1,4 @@
-"""Train frozen SpaceInvaders candidates. Budgets count decisions (four ALE frames each)."""
+"""Train frozen Atari candidates. Budgets count decisions (up to four ALE frames each)."""
 import argparse
 from copy import deepcopy
 from inspect import signature
@@ -14,19 +14,20 @@ from .expansion_offpolicy import _project
 
 
 class AtariQ(nn.Module):
-    def __init__(self, algorithm):
+    def __init__(self, algorithm, actions=6):
         super().__init__()
         self.algorithm = algorithm
+        self.actions = actions
         n = 51 if algorithm == "c51" else 1
         self.network = nn.Sequential(
             nn.Conv2d(4, 32, 8, 4), nn.ReLU(), nn.Conv2d(32, 64, 4, 2), nn.ReLU(),
             nn.Conv2d(64, 64, 3), nn.ReLU(), nn.Flatten(),
-            nn.Linear(3136, 512), nn.ReLU(), nn.Linear(512, 6 * n),
+            nn.Linear(3136, 512), nn.ReLU(), nn.Linear(512, actions * n),
         )
         self.register_buffer("atoms", torch.linspace(-10., 10., n) if n > 1 else None)
 
     def logits(self, stacks):
-        return self.network(stacks.float() / 255.).reshape(len(stacks), 6, -1)
+        return self.network(stacks.float() / 255.).reshape(len(stacks), self.actions, -1)
 
     def forward(self, stacks):
         out = self.logits(stacks)
@@ -35,8 +36,8 @@ class AtariQ(nn.Module):
         return (out.softmax(-1) * self.atoms).sum(-1)
 
 
-def make_network(algorithm):
-    return AtariQ(algorithm)
+def make_network(algorithm, actions=6):
+    return AtariQ(algorithm, actions)
 
 
 @torch.inference_mode()
@@ -48,9 +49,12 @@ def greedy_actions(net, stacks):
 def load_policy(path, device="cpu"):
     options = {"weights_only": True} if "weights_only" in signature(torch.load).parameters else {}
     checkpoint = torch.load(path, map_location="cpu", **options)
-    net = make_network(checkpoint.get("algorithm", "dqn"))
     # Public CleanRL DQN is a plain state_dict using the same network.* keys.
-    net.load_state_dict(checkpoint.get("weights", checkpoint))
+    weights = checkpoint.get("weights", checkpoint)
+    algorithm = checkpoint.get("algorithm", "dqn")
+    atoms = len(weights["atoms"]) if "atoms" in weights else 1
+    net = make_network(algorithm, weights["network.9.weight"].shape[0] // atoms)
+    net.load_state_dict(weights)
     return net.to(device).eval()
 
 
@@ -117,25 +121,29 @@ def update(net, target, batch, optimizer):
 
 
 def train(args):
-    from .ale_env import SpaceInvaders
+    from .ale_env import make_env
     torch.set_num_threads(1)
     torch.manual_seed(args.seed)
     rng = np.random.default_rng(args.seed)
-    env = SpaceInvaders(args.mode, args.seed)
+    env = make_env(args.game, args.mode, args.seed)
     state = env.reset()
-    net = make_network(args.algorithm).to(args.device)
+    net = make_network(args.algorithm, len(env.action_codes)).to(args.device)
     target = deepcopy(net).requires_grad_(False)
-    optimizer = torch.optim.Adam(net.parameters(), lr=args.learning_rate, eps=1e-5)
+    optimizer = torch.optim.Adam(net.parameters(), lr=args.learning_rate, eps=args.adam_eps)
     replay = FrameReplay(args.capacity)
     checkpoints = set(args.checkpoints) | {args.steps}
     args.out.mkdir(parents=True, exist_ok=True)
     loss = None
     updates = games = 0
+    print(f"game={args.game} mode={args.mode} algorithm={args.algorithm} recipe={args.recipe} "
+          f"seed={args.seed} steps={args.steps} replay={args.capacity} warmup={args.warmup} "
+          f"lr={args.learning_rate} adam_eps={args.adam_eps} eps_decay={args.epsilon_decay}", flush=True)
     start = time.monotonic()
     for step in range(1, args.steps + 1):
-        epsilon = max(.01, 1. - .99 * step / 1_000_000)
+        decay_step = max(step - args.warmup, 0) if args.recipe == "dopamine" else step
+        epsilon = max(.01, 1. - .99 * decay_step / args.epsilon_decay)
         if step <= args.warmup or rng.random() < epsilon:
-            action = int(rng.integers(6))
+            action = int(rng.integers(net.actions))
         else:
             action = int(greedy_actions(net, state[None]).item())
         nxt, reward, terminated, truncated = env.step(action)
@@ -151,7 +159,8 @@ def train(args):
             target.load_state_dict(net.state_dict())
         if step in checkpoints:
             path = args.out / f"checkpoint-{step}.pt"
-            data = dict(algorithm=args.algorithm, mode=args.mode, seed=args.seed, step=step,
+            data = dict(game=args.game, algorithm=args.algorithm, recipe=args.recipe,
+                        mode=args.mode, seed=args.seed, step=step,
                         updates=updates, weights=net.state_dict())
             torch.save(data, path.with_suffix(".tmp"))
             path.with_suffix(".tmp").replace(path)
@@ -163,20 +172,37 @@ def train(args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--mode", required=True, type=int, choices=[0, 1])
+    parser.add_argument("--game", choices=["space_invaders", "breakout"], default="space_invaders")
+    parser.add_argument("--mode", required=True, type=int)
+    parser.add_argument("--recipe", choices=["current", "dopamine"], default="current",
+                        help="Dopamine uses its C51 replay, optimizer and exploration parameters.")
     parser.add_argument("--algorithm", required=True, choices=["dqn", "c51"])
     parser.add_argument("--seed", required=True, type=int)
     parser.add_argument("--out", required=True, type=Path)
     parser.add_argument("--device", default="cuda")
     parser.add_argument("--steps", type=int, default=10_000_000)
     parser.add_argument("--checkpoints", type=int, nargs="+", default=[2_500_000, 5_000_000, 10_000_000])
-    parser.add_argument("--learning-rate", type=float, default=1e-4)
-    parser.add_argument("--capacity", type=int, default=100_000)
-    parser.add_argument("--warmup", type=int, default=50_000)
+    parser.add_argument("--learning-rate", type=float)
+    parser.add_argument("--capacity", type=int)
+    parser.add_argument("--warmup", type=int)
     parser.add_argument("--batch-size", type=int, default=32)
     parser.add_argument("--train-every", type=int, default=4)
     parser.add_argument("--target-every", type=int, default=8_000)
     args = parser.parse_args()
+    if args.recipe == "dopamine":
+        if args.algorithm != "c51":
+            parser.error("the dopamine recipe is for C51")
+        rate, capacity, warmup = 2.5e-4, 1_000_000, 20_000
+        args.adam_eps, args.epsilon_decay = 3.125e-4, 250_000
+    else:
+        rate, capacity, warmup = 1e-4, 100_000, 50_000
+        args.adam_eps, args.epsilon_decay = 1e-5, 1_000_000
+    if args.learning_rate is None:
+        args.learning_rate = rate
+    if args.capacity is None:
+        args.capacity = capacity
+    if args.warmup is None:
+        args.warmup = warmup
     if args.capacity < 5:
         parser.error("capacity must fit a four-frame transition")
     train(args)
