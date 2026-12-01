@@ -1,6 +1,6 @@
-# Policy Learnware v0.2
+# Policy Learnware v0.3
 
-[四任务 DMC 与 DOPE 封稿成绩](docs/v0.2-report.md)
+[v0.3 规划](docs/v0.3-plan.md) · [三表诊断用法](docs/drift-analysis.md) · [v0.2 封稿成绩](docs/v0.2-report.md)
 
 用上传策略在来源任务上的执行轨迹建立 RKME。复用者在本地把有限的目标专家轨迹压缩为需求规约，平台用核距离召回冻结策略，然后复用者用同一批日志执行 FQE 或 AM，通过估计的目标任务回报选出一个策略。代码在一台机器上模拟各方的数据流。独立的评分命令读取留出的真实闭环回报。
 

@@ -1,1 +1,1 @@
-"""Policy Learnware v0.1."""
+"""Offline retrieval and evaluation of frozen reinforcement learning policies."""

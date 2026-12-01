@@ -1,4 +1,4 @@
-"""Independent paired target rollouts for the three continuous-control catalogs."""
+"""Independent paired target rollouts for continuous-control catalogs."""
 import argparse
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -6,6 +6,8 @@ from tempfile import TemporaryDirectory
 import numpy as np
 
 from .data import read_json, write_json
+from .expansion_env import source_feature
+from .judge_traces import JudgeTrace
 from .policies import load_policy
 
 
@@ -43,8 +45,8 @@ class PairedEnvironment:
         if protocol["kind"] != "observation_rejection":
             raise ValueError(f"unsupported target reset: {protocol['kind']}")
         components = protocol["components"]
-        target_index = (int(env.mj_model.body("target").mocapid[0])
-                        if panel["task"] == "ReacherEasy" else None)
+        measure = (source_feature(panel["task"], env)
+                   if panel["task"] in ("ReacherEasy", "FingerTurnHard") else None)
         states, actual_seeds = [], []
         for requested in panel["resets"]:
             # The archived sampler chooses the mixture component once, before rejection.
@@ -57,8 +59,8 @@ class PairedEnvironment:
                 obs = np.asarray(state.obs)
                 if not np.isfinite(obs).all():
                     raise ValueError("nonfinite target reset")
-                if component.get("reset_feature") == "target_x_world_m":
-                    value = float(state.data.mocap_pos[target_index, 0])
+                if component.get("reset_feature") in ("target_x_world_m", "target_z_minus_hinge_z_m"):
+                    value = float(measure(state))
                 else:
                     value = obs[component["observation_index"]]
                 if component["lower"] <= value < component["upper"]:
@@ -71,8 +73,8 @@ class PairedEnvironment:
         self.step = jax.jit(jax.vmap(env.step))
         self.actual_seeds = actual_seeds
 
-    def rollout(self, policy, panel, record=None):
-        """Optionally record behavior transitions for the disjoint query panel."""
+    def rollout(self, policy, panel, record=None, trace=None):
+        """Query behavior logging and independent judge tracing use separate outputs."""
         state = self.initial
         n, horizon = len(panel["resets"]), panel["horizon"]
         lengths = np.full(n, horizon)
@@ -107,6 +109,11 @@ class PairedEnvironment:
             if t + 1 < horizon and np.any(cutoff & ~ended):
                 raise ValueError("target time limit precedes the evaluation horizon")
             terminal = np.asarray(state.done, dtype=bool).reshape(n) & ~cutoff
+            if trace is not None:
+                lanes = np.flatnonzero(~ended)
+                trace.step(t, lanes, observations=obs[lanes], actions=actions[lanes],
+                           next_observations=np.asarray(state.obs)[lanes], rewards=reward[lanes],
+                           terminated=terminal[lanes], truncated=(t + 1 == horizon) & ~terminal[lanes])
             lengths[terminal & ~ended] = t + 1
             ended |= terminal
             if ended.all():
@@ -142,10 +149,18 @@ def run(args):
     folder = args.out / args.request
     folder.mkdir(parents=True, exist_ok=True)
     names = sorted(catalog["policies"])
+    trace_only = getattr(args, "trace_only", False)
+    ids = getattr(args, "candidate_ids", None)
+    if ids:
+        if not trace_only or set(ids) - set(names):
+            raise ValueError("candidate IDs must be in this catalog and used with --trace-only")
+        names = list(dict.fromkeys(ids))
     stop = len(names) if args.stop is None else args.stop
     if not 0 <= args.start < stop <= len(names):
         raise ValueError("invalid candidate shard")
     meta = dict(panel, catalog=str(args.catalog.resolve()), manifest=str(args.manifest.resolve()))
+    if trace_only:
+        meta["output"] = "independent candidate trajectories"
     meta_path = folder / "panel.json"
     if meta_path.exists() and read_json(meta_path) != meta:
         raise ValueError(f"output already contains a different target panel: {folder}")
@@ -161,8 +176,17 @@ def run(args):
             raise ValueError("this batched judge expects a production policy or a bounded stochastic execution")
         if env is None:
             env = PairedEnvironment(panel)
-        episodes = env.rollout(load_policy(spec), panel)
-        write_cell(dest, episodes, panel, env.actual_seeds)
+        policy = load_policy(spec)
+        if trace_only:
+            trace = JudgeTrace(len(panel["resets"]), panel["horizon"])
+            episodes = env.rollout(policy, panel, trace=trace)
+            trace.publish(folder, name, [
+                dict(requested_reset=requested, actual_reset=actual, policy_seed=seed,
+                     task=panel["task"], request=args.request)
+                for requested, actual, seed in zip(panel["resets"], env.actual_seeds, panel["policy_seeds"])])
+        else:
+            episodes = env.rollout(policy, panel)
+            write_cell(dest, episodes, panel, env.actual_seeds)
         mean = np.mean([r.sum(dtype=float) for r, _ in episodes])
         print(f"{args.request} {name} episodes={len(episodes)} mean_return={mean:.3f}", flush=True)
 
@@ -193,6 +217,8 @@ def main():
     roll.add_argument("--manifest", type=Path, required=True)
     roll.add_argument("--start", type=int, default=0)
     roll.add_argument("--stop", type=int)
+    roll.add_argument("--trace-only", action="store_true", help="write full episodes to a separate judge directory")
+    roll.add_argument("--candidate-ids", nargs="+", help="trace selected candidate IDs with the original eight resets")
     collect = modes.add_parser("index")
     collect.add_argument("--requests", nargs="+", required=True)
     for p in (roll, collect):

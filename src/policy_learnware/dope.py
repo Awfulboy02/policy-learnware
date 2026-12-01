@@ -99,17 +99,22 @@ class DopePolicy:
         self.action_dim = next(node.shape[-1] for node in self.actor.get_inputs() if node.name == "noise")
         self.rng = np.random.default_rng(seed)
 
-    def sample(self, observations, rng):
-        observations = np.asarray(observations, dtype=np.float32)
-        batch = np.atleast_2d(observations)
-        shape = (len(batch), self.action_dim)
+    def draw_noise(self, size, rng):
+        shape = (size, self.action_dim)
         if self.action_mode == "google":
-            noise = rng.standard_normal(shape).astype(np.float32)
-        else:
-            # ADM-v2 takes tanh(mean). PCM uses tanh(mean + exp(raw_log_std)).
-            noise = np.full(shape, 1 if self.action_mode == "pcm" else 0, dtype=np.float32)
-        actions, = self.actor.run(["action"], {"observations": batch, "noise": noise})
+            return rng.standard_normal(shape).astype(np.float32)
+        # ADM-v2 takes tanh(mean). PCM uses tanh(mean + exp(raw_log_std)).
+        return np.full(shape, 1 if self.action_mode == "pcm" else 0, dtype=np.float32)
+
+    def act_with_noise(self, observations, noise):
+        observations = np.asarray(observations, dtype=np.float32)
+        actions, = self.actor.run(["action"], {"observations": np.atleast_2d(observations),
+                                              "noise": np.atleast_2d(np.asarray(noise, dtype=np.float32))})
         return actions[0] if observations.ndim == 1 else actions
+
+    def sample(self, observations, rng):
+        noise = self.draw_noise(len(np.atleast_2d(observations)), rng)
+        return self.act_with_noise(observations, noise)
 
     def __call__(self, observations):
         return self.sample(observations, self.rng)

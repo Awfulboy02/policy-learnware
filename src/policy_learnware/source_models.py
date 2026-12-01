@@ -77,7 +77,7 @@ def fit_dynamics(episodes, settings, out, method, *, span, steps, seed, device, 
     return metadata
 
 
-def load_dynamics(path, settings, device):
+def load_dynamics(path, settings, device, *, include_seed=False):
     from inspect import signature
     import torch
     options = {"weights_only": True} if "weights_only" in signature(torch.load).parameters else {}
@@ -87,7 +87,10 @@ def load_dynamics(path, settings, device):
     config = checkpoint["config"]
     model = _implementation(config["method"]).make_model(**config)
     model.load_state_dict(checkpoint["weights"])
-    return model.to(device).eval(), config
+    model = model.to(device).eval()
+    if include_seed:
+        return model, config, checkpoint.get("seed")
+    return model, config
 
 
 def train_projections(source_path, catalog_path, model_path, out, *, samples=256, ridge=1e-3,
